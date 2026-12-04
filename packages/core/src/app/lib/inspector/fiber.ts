@@ -16,6 +16,7 @@ type FiberLike = {
   stateNode?: unknown;
   _debugSource?: { fileName?: string; lineNumber?: number; columnNumber?: number };
   memoizedProps?: { __source?: { fileName?: string; lineNumber?: number; columnNumber?: number } };
+  _debugOwner?: { type?: unknown } | null;
 };
 
 function getFiber(el: Element): FiberLike | null {
@@ -92,4 +93,9 @@ export function findSourceScopes(el: HTMLElement): { line: number; column: numbe
     if (parent.hasAttribute('data-inspector-root')) break;
   }
   return scopes;
+}
+
+// The component whose render produced this element's JSX — dev builds only.
+export function jsxOwnerType(el: Element): unknown {
+  return getFiber(el)?._debugOwner?.type;
 }

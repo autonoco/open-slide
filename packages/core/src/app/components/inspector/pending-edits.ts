@@ -24,6 +24,7 @@ export type Bucket = {
   origTexts: Map<string /* instanceId */, { value: string }>;
   origHtmls: Map<string /* instanceId */, TextDomSnapshot>;
   origAttrs: Map<string, string | null>;
+  removed: boolean;
 };
 
 export function createBucket(line: number, column: number): Bucket {
@@ -38,6 +39,7 @@ export function createBucket(line: number, column: number): Bucket {
     origTexts: new Map(),
     origHtmls: new Map(),
     origAttrs: new Map(),
+    removed: false,
   };
 }
 

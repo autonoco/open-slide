@@ -7,14 +7,7 @@ export function baseOptions(): BaseLayoutProps {
     nav: {
       title: (
         <>
-          <Image
-            src="/autono.svg"
-            alt=""
-            aria-hidden
-            width={24}
-            height={24}
-            className="h-6 w-6 rounded-[4px]"
-          />
+          <Image src="/autono.svg" alt="" aria-hidden width={24} height={24} className="h-6 w-6" />
           <span>{appName}</span>
         </>
       ),

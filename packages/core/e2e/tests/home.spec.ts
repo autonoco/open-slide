@@ -56,7 +56,7 @@ test.describe('home slide browser', () => {
   test('theme toggle switches to dark mode', async ({ page }) => {
     await page.goto('/');
     await page.getByRole('button', { name: 'Toggle theme' }).click();
-    await page.getByRole('menuitem', { name: 'Dark' }).click();
+    await page.getByRole('menuitemradio', { name: 'Dark' }).click();
     await expect(page.locator('html')).toHaveClass(/dark/);
   });
 

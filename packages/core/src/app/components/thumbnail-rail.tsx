@@ -2,9 +2,11 @@ import {
   closestCenter,
   DndContext,
   type DragEndEvent,
+  type DragOverEvent,
   type DragStartEvent,
   KeyboardSensor,
   PointerSensor,
+  type UniqueIdentifier,
   useSensor,
   useSensors,
 } from '@dnd-kit/core';
@@ -22,10 +24,12 @@ import {
   Grid2x2,
   ListOrdered,
   type LucideIcon,
+  Plus,
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useOptionalInspector } from '@/components/inspector/inspector-provider';
 import { Button } from '@/components/ui/button';
 import {
   ContextMenu,
@@ -36,7 +40,8 @@ import {
 } from '@/components/ui/context-menu';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
-import { format, useLocale } from '@/lib/use-locale';
+import { haptic } from '@/lib/desktop';
+import { format, plural, useLocale } from '@/lib/use-locale';
 import { cn, pad2 } from '@/lib/utils';
 import type { DesignSystem } from '../lib/design';
 import { SlidePageProvider } from '../lib/page-context';
@@ -45,6 +50,7 @@ import { CANVAS_HEIGHT, CANVAS_WIDTH } from '../lib/sdk';
 import type { SlideTransition } from '../lib/transition';
 import { prefersReducedMotion } from '../lib/use-prefers-reduced-motion';
 import { SlideCanvas } from './slide-canvas';
+import { SafePage } from './slide-error';
 import {
   getCenteredThumbnailScrollTop,
   getThumbnailOffscreenDirection,
@@ -54,6 +60,8 @@ import {
 type Orientation = 'vertical' | 'horizontal';
 
 export type ThumbnailActions = {
+  // Adds an empty page after the page at `index`.
+  onAdd: (index: number) => void;
   onDuplicate: (index: number) => void;
   onDelete: (index: number) => void;
 };
@@ -74,6 +82,33 @@ type Props = {
   onOverview?: () => void;
 };
 
+// Pending comments on one page, shown on the rail only while the comment tool
+// is active. It is the rail's only reader of the inspector, whose context
+// changes on every selection and buffered edit, so it stays a leaf of its own.
+function PageCommentBadge({ index, className }: { index: number; className?: string }) {
+  const inspector = useOptionalInspector();
+  const t = useLocale();
+  if (!inspector?.commentMode) return null;
+  let count = 0;
+  for (const comment of inspector.comments) {
+    if (comment.page === index) count += 1;
+  }
+  if (count === 0) return null;
+  return (
+    <span
+      role="img"
+      aria-label={format(plural(count, t.inspector.commentsCount), { count })}
+      data-page-comments={count}
+      className={cn(
+        'flex h-4 min-w-4 items-center justify-center rounded-full bg-brand px-1 font-mono text-[9.5px] font-semibold leading-none text-brand-foreground tabular-nums',
+        className,
+      )}
+    >
+      {count}
+    </span>
+  );
+}
+
 const DEFAULT_VERTICAL_THUMB_WIDTH = 184;
 const VERTICAL_RAIL_CHROME = 80;
 const MIN_VERTICAL_THUMB_WIDTH = 120;
@@ -85,24 +120,45 @@ const HORIZONTAL_LABEL_HEIGHT = 12;
 const HORIZONTAL_LABEL_GAP = 6;
 const VERTICAL_THUMB_PADDING_Y = 12;
 const VERTICAL_THUMB_GAP = 8;
-const VIRTUAL_OVERSCAN = 4;
+const VIRTUAL_OVERSCAN = 2;
 
-export function ThumbnailRail({
+export const ThumbnailRail = memo(function ThumbnailRail({
   pages,
   design,
   current,
-  onSelect,
+  onSelect: onSelectProp,
   onReorder,
-  actions,
+  actions: actionsProp,
   orientation = 'vertical',
   width,
   moduleTransition,
   onOverview,
 }: Props) {
+  // The route rebuilds these handlers on every page turn; thumbnails get
+  // identities that never change so a turn re-renders only the two that swap
+  // the active state.
+  const handlersRef = useRef({ onSelect: onSelectProp, actions: actionsProp });
+  handlersRef.current = { onSelect: onSelectProp, actions: actionsProp };
+  const onSelect = useCallback((index: number) => handlersRef.current.onSelect(index), []);
+  const hasActions = actionsProp !== undefined;
+  const actions = useMemo<ThumbnailActions | undefined>(
+    () =>
+      hasActions
+        ? {
+            onAdd: (index) => handlersRef.current.actions?.onAdd(index),
+            onDuplicate: (index) => handlersRef.current.actions?.onDuplicate(index),
+            onDelete: (index) => handlersRef.current.actions?.onDelete(index),
+          }
+        : undefined,
+    [hasActions],
+  );
+  const sortable = onReorder !== undefined;
+
   const activeRef = useRef<HTMLButtonElement | null>(null);
   const virtualListRef = useRef<HTMLDivElement | null>(null);
   const verticalViewportRef = useRef<HTMLElement | null>(null);
   const focusCurrentAfterScrollRef = useRef(false);
+  const focusAfterArrowRef = useRef(false);
   const [currentPosition, setCurrentPosition] = useState<ThumbnailOffscreenDirection>(null);
   const t = useLocale();
 
@@ -172,74 +228,62 @@ export function ThumbnailRail({
     return () => cancelAnimationFrame(frame);
   }, [currentPosition]);
 
-  const renderThumb = useCallback(
-    (PageComp: Page, i: number) => {
-      const active = i === current;
-      const inner = (
-        <ThumbContents
-          index={i}
-          total={pages.length}
-          active={active}
-          page={PageComp}
-          design={design}
-          scale={scale}
-          thumbWidth={thumbWidth}
-          height={height}
-          moduleTransition={moduleTransition}
-        />
-      );
+  useLayoutEffect(() => {
+    if (!focusAfterArrowRef.current || !activeRef.current) return;
+    activeRef.current.focus({ preventScroll: true });
+    focusAfterArrowRef.current = false;
+  });
 
-      const node = onReorder ? (
-        <SortableThumb
-          index={i}
-          active={active}
-          activeRef={active ? activeRef : undefined}
-          onSelect={() => onSelect(i)}
-          ariaLabel={format(t.thumbnailRail.goToPageAria, { n: i + 1 })}
-        >
-          {inner}
-        </SortableThumb>
-      ) : (
-        <button
-          type="button"
-          ref={active ? activeRef : undefined}
-          onClick={() => onSelect(i)}
-          aria-label={format(t.thumbnailRail.goToPageAria, { n: i + 1 })}
-          aria-current={active ? 'page' : undefined}
-          className={thumbButtonClass(active)}
-        >
-          {inner}
-        </button>
-      );
-
-      if (!actions) {
-        return <Fragment key={i}>{node}</Fragment>;
-      }
-      return (
-        <ThumbContextMenu
-          key={i}
-          index={i}
-          actions={actions}
-          pageCount={pages.length}
-          ariaLabel={format(t.thumbnailRail.pageActionsAria, { n: i + 1 })}
-        >
-          {node}
-        </ThumbContextMenu>
-      );
+  const onThumbnailArrowKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
+      const direction =
+        event.key === 'ArrowRight' || event.key === 'ArrowDown'
+          ? 1
+          : event.key === 'ArrowLeft' || event.key === 'ArrowUp'
+            ? -1
+            : 0;
+      if (!direction) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const next = Math.min(Math.max(index + direction, 0), pages.length - 1);
+      if (next === index) return;
+      focusAfterArrowRef.current = true;
+      onSelect(next);
     },
+    [onSelect, pages.length],
+  );
+
+  const renderThumb = useCallback(
+    (PageComp: Page, i: number, active: boolean) => (
+      <VerticalThumb
+        index={i}
+        total={pages.length}
+        active={active}
+        page={PageComp}
+        design={design}
+        scale={scale}
+        thumbWidth={thumbWidth}
+        height={height}
+        moduleTransition={moduleTransition}
+        sortable={sortable}
+        actions={actions}
+        activeRef={activeRef}
+        onSelect={onSelect}
+        onArrowKeyDown={onThumbnailArrowKeyDown}
+      />
+    ),
     [
       actions,
-      current,
       design,
       height,
       moduleTransition,
-      onReorder,
       onSelect,
+      onThumbnailArrowKeyDown,
       pages.length,
       scale,
+      sortable,
       thumbWidth,
-      t.thumbnailRail.goToPageAria,
-      t.thumbnailRail.pageActionsAria,
     ],
   );
 
@@ -256,6 +300,7 @@ export function ThumbnailRail({
             actions={actions}
             activeRef={activeRef}
             onSelect={onSelect}
+            onArrowKeyDown={onThumbnailArrowKeyDown}
             scale={scale}
             thumbWidth={horizontalWidth}
           />
@@ -264,39 +309,65 @@ export function ThumbnailRail({
     );
   }
 
-  const list = (
-    <aside className="flex flex-col gap-2 px-3 pb-3">
-      <div className="-mx-3 sticky top-0 z-10 bg-sidebar px-4 pt-3 pb-1">
-        <div className="flex items-center justify-between gap-2">
-          <span className="eyebrow">{t.thumbnailRail.pages}</span>
-          <div className="flex items-center gap-1.5">
-            <span className="folio">{pad2(pages.length)}</span>
-            {onOverview && (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <button
-                      type="button"
-                      onClick={onOverview}
-                      aria-label={t.thumbnailRail.overviewAria}
-                      className={cn(
-                        'flex size-5 items-center justify-center rounded-[3px] text-muted-foreground/70 outline-none',
-                        'motion-safe:transition-colors hover:bg-muted hover:text-foreground',
-                        'focus-visible:ring-1 focus-visible:ring-brand',
-                      )}
-                    >
-                      <Grid2x2 className="size-3.5" strokeWidth={1.75} />
-                    </button>
-                  }
-                />
-                <TooltipContent side="bottom" sideOffset={6}>
-                  {t.thumbnailRail.overviewAria}
-                </TooltipContent>
-              </Tooltip>
-            )}
-          </div>
+  const header = (
+    <div className="shrink-0 px-4 pt-3 pb-3">
+      <div className="flex items-center justify-between gap-2">
+        <span className="eyebrow">{t.thumbnailRail.pages}</span>
+        <div className="flex items-center gap-1.5">
+          <span className="folio">{pad2(pages.length)}</span>
+          {actions && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    onClick={() => actions.onAdd(current)}
+                    aria-label={t.thumbnailRail.addPage}
+                    className={cn(
+                      'flex size-5 items-center justify-center rounded-[3px] text-muted-foreground/70 outline-none',
+                      'motion-safe:transition-colors hover:bg-muted hover:text-foreground',
+                      'focus-visible:ring-1 focus-visible:ring-brand',
+                    )}
+                  >
+                    <Plus className="size-3.5" strokeWidth={1.75} />
+                  </button>
+                }
+              />
+              <TooltipContent side="bottom" sideOffset={6}>
+                {t.thumbnailRail.addPage}
+              </TooltipContent>
+            </Tooltip>
+          )}
+          {onOverview && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    onClick={onOverview}
+                    aria-label={t.thumbnailRail.overviewAria}
+                    className={cn(
+                      'flex size-5 items-center justify-center rounded-[3px] text-muted-foreground/70 outline-none',
+                      'motion-safe:transition-colors hover:bg-muted hover:text-foreground',
+                      'focus-visible:ring-1 focus-visible:ring-brand',
+                    )}
+                  >
+                    <Grid2x2 className="size-3.5" strokeWidth={1.75} />
+                  </button>
+                }
+              />
+              <TooltipContent side="bottom" sideOffset={6}>
+                {t.thumbnailRail.overviewAria}
+              </TooltipContent>
+            </Tooltip>
+          )}
         </div>
       </div>
+    </div>
+  );
+
+  const list = (
+    <aside className="px-3 pb-3">
       <VirtualThumbList
         pages={pages}
         current={current}
@@ -320,26 +391,29 @@ export function ThumbnailRail({
 
   return (
     <TooltipProvider delay={200}>
-      <div className="relative h-full">
-        <ScrollArea className="h-full bg-sidebar [&_[data-slot=scroll-area-scrollbar]]:z-20">
-          {scrollAreaContents}
-        </ScrollArea>
-        {currentPosition && (
-          <CurrentThumbnailButton
-            direction={currentPosition}
-            label={format(
-              currentPosition === 'above'
-                ? t.thumbnailRail.scrollUpToCurrentPage
-                : t.thumbnailRail.scrollDownToCurrentPage,
-              { n: current + 1 },
-            )}
-            onActivate={scrollToCurrent}
-          />
-        )}
+      <div className="flex h-full flex-col bg-sidebar">
+        {header}
+        <div className="relative min-h-0 flex-1">
+          <ScrollArea className="h-full [&_[data-slot=scroll-area-scrollbar]]:z-20">
+            {scrollAreaContents}
+          </ScrollArea>
+          {currentPosition && (
+            <CurrentThumbnailButton
+              direction={currentPosition}
+              label={format(
+                currentPosition === 'above'
+                  ? t.thumbnailRail.scrollUpToCurrentPage
+                  : t.thumbnailRail.scrollDownToCurrentPage,
+                { n: current + 1 },
+              )}
+              onActivate={scrollToCurrent}
+            />
+          )}
+        </div>
       </div>
     </TooltipProvider>
   );
-}
+});
 
 function CurrentThumbnailButton({
   direction,
@@ -379,9 +453,9 @@ function CurrentThumbnailButton({
               onActivate(true);
             }}
             className={cn(
-              'pointer-events-auto absolute left-1/2 z-30 -translate-x-1/2 bg-card/95 shadow-floating backdrop-blur-sm',
+              'pointer-events-auto absolute left-1/2 z-30 -translate-x-1/2 bg-material shadow-floating backdrop-blur-xl backdrop-saturate-150',
               'motion-safe:animate-in motion-safe:fade-in-0 motion-safe:zoom-in-95 motion-safe:duration-150',
-              direction === 'above' ? 'top-10' : 'bottom-3',
+              direction === 'above' ? 'top-3' : 'bottom-3',
             )}
           >
             <Icon className="size-3.5" strokeWidth={1.75} aria-hidden />
@@ -411,6 +485,7 @@ function HorizontalVirtualThumbList({
   actions,
   activeRef,
   onSelect,
+  onArrowKeyDown,
   scale,
   thumbWidth,
 }: {
@@ -420,12 +495,12 @@ function HorizontalVirtualThumbList({
   actions?: ThumbnailActions;
   activeRef: React.MutableRefObject<HTMLButtonElement | null>;
   onSelect: (index: number) => void;
+  onArrowKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => void;
   scale: number;
   thumbWidth: number;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLElement | null>(null);
-  const t = useLocale();
   const itemWidth = thumbWidth + HORIZONTAL_THUMB_GAP;
   const listHeight =
     HORIZONTAL_RAIL_PADDING_Y * 2 +
@@ -438,7 +513,8 @@ function HorizontalVirtualThumbList({
     const viewport = viewportRef.current;
     if (!viewport) return;
     const scrollLeft = Math.max(0, viewport.scrollLeft - HORIZONTAL_RAIL_PADDING_X);
-    setRange(getVisibleRange(scrollLeft, pages.length, viewport.clientWidth, itemWidth));
+    const next = getVisibleRange(scrollLeft, pages.length, viewport.clientWidth, itemWidth);
+    setRange((prev) => (sameRange(prev, next) ? prev : next));
   }, [itemWidth, pages.length]);
 
   useLayoutEffect(() => {
@@ -485,70 +561,32 @@ function HorizontalVirtualThumbList({
     }
 
     const scrollLeft = Math.max(0, viewport.scrollLeft - HORIZONTAL_RAIL_PADDING_X);
-    setRange(getVisibleRange(scrollLeft, pages.length, viewport.clientWidth, itemWidth));
+    const next = getVisibleRange(scrollLeft, pages.length, viewport.clientWidth, itemWidth);
+    setRange((prev) => (sameRange(prev, next) ? prev : next));
   }, [current, itemWidth, pages.length, thumbWidth]);
 
   const visibleRange = clampVisibleRange(range, current, pages.length);
   const visible = [];
   for (let i = visibleRange.start; i < visibleRange.end; i++) {
-    const PageComp = pages[i];
-    const active = i === current;
-    const button = (
-      <button
-        type="button"
-        ref={active ? activeRef : undefined}
-        onClick={() => onSelect(i)}
-        aria-label={format(t.thumbnailRail.goToPageAria, { n: i + 1 })}
-        aria-current={active ? 'page' : undefined}
-        className={cn(
-          'group/thumb relative flex shrink-0 flex-col items-center gap-1.5 rounded-[6px] outline-none motion-safe:transition-[scale] motion-safe:duration-100 active:scale-[0.985]',
-          'focus-visible:ring-1 focus-visible:ring-brand focus-visible:ring-offset-1 focus-visible:ring-offset-sidebar',
-        )}
-      >
-        <span
-          className={cn(
-            'font-mono text-[9.5px] font-medium tracking-[0.06em] tabular-nums uppercase',
-            active ? 'text-brand' : 'text-muted-foreground/70',
-          )}
-        >
-          {pad2(i + 1)}
-        </span>
-        <div
-          className={cn(
-            'relative shrink-0 overflow-hidden rounded-[4px] border bg-card motion-safe:transition-[border-color,box-shadow]',
-            active
-              ? 'border-brand shadow-[0_0_0_1px_var(--brand)]'
-              : 'border-hairline group-hover/thumb:border-foreground/25',
-          )}
-          style={{ width: thumbWidth, height: HORIZONTAL_THUMB_HEIGHT }}
-        >
-          <SlideCanvas scale={scale} center={false} flat freezeMotion design={design}>
-            <SlidePageProvider index={i} total={pages.length}>
-              <PageComp />
-            </SlidePageProvider>
-          </SlideCanvas>
-        </div>
-      </button>
-    );
-
     visible.push(
       <div
         key={i}
         className="absolute top-2.5"
         style={{ left: HORIZONTAL_RAIL_PADDING_X + i * itemWidth, width: thumbWidth }}
       >
-        {actions ? (
-          <ThumbContextMenu
-            index={i}
-            actions={actions}
-            pageCount={pages.length}
-            ariaLabel={format(t.thumbnailRail.pageActionsAria, { n: i + 1 })}
-          >
-            {button}
-          </ThumbContextMenu>
-        ) : (
-          button
-        )}
+        <HorizontalThumb
+          index={i}
+          total={pages.length}
+          active={i === current}
+          page={pages[i]}
+          design={design}
+          scale={scale}
+          thumbWidth={thumbWidth}
+          actions={actions}
+          activeRef={activeRef}
+          onSelect={onSelect}
+          onArrowKeyDown={onArrowKeyDown}
+        />
       </div>,
     );
   }
@@ -567,6 +605,85 @@ function HorizontalVirtualThumbList({
   );
 }
 
+const HorizontalThumb = memo(function HorizontalThumb({
+  index,
+  total,
+  active,
+  page,
+  design,
+  scale,
+  thumbWidth,
+  actions,
+  activeRef,
+  onSelect,
+  onArrowKeyDown,
+}: {
+  index: number;
+  total: number;
+  active: boolean;
+  page: Page;
+  design?: DesignSystem;
+  scale: number;
+  thumbWidth: number;
+  actions?: ThumbnailActions;
+  activeRef: React.MutableRefObject<HTMLButtonElement | null>;
+  onSelect: (index: number) => void;
+  onArrowKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => void;
+}) {
+  const t = useLocale();
+  const button = (
+    <button
+      type="button"
+      ref={active ? activeRef : undefined}
+      onClick={() => onSelect(index)}
+      onKeyDown={(event) => onArrowKeyDown(event, index)}
+      aria-label={format(t.thumbnailRail.goToPageAria, { n: index + 1 })}
+      aria-current={active ? 'page' : undefined}
+      className={cn(
+        'group/thumb relative flex shrink-0 flex-col items-center gap-1.5 rounded-[6px] text-left outline-none motion-safe:transition-[scale] motion-safe:duration-100 active:scale-[0.985]',
+        'focus-visible:ring-1 focus-visible:ring-brand focus-visible:ring-offset-1 focus-visible:ring-offset-sidebar',
+      )}
+    >
+      <span
+        className={cn(
+          'font-mono text-[9.5px] font-medium tracking-[0.06em] tabular-nums uppercase',
+          active ? 'text-brand' : 'text-muted-foreground/70',
+        )}
+      >
+        {pad2(index + 1)}
+      </span>
+      <div
+        className={cn(
+          'relative shrink-0 overflow-hidden rounded-[4px] border bg-card motion-safe:transition-[border-color,box-shadow]',
+          active
+            ? 'border-brand shadow-[0_0_0_1px_var(--brand)]'
+            : 'border-hairline group-hover/thumb:border-foreground/25',
+        )}
+        style={{ width: thumbWidth, height: HORIZONTAL_THUMB_HEIGHT }}
+      >
+        <SlideCanvas scale={scale} center={false} flat freezeMotion design={design}>
+          <SlidePageProvider index={index} total={total}>
+            <SafePage page={page} />
+          </SlidePageProvider>
+        </SlideCanvas>
+      </div>
+      <PageCommentBadge index={index} className="absolute -top-0.5 -right-1" />
+    </button>
+  );
+
+  if (!actions) return button;
+  return (
+    <ThumbContextMenu
+      index={index}
+      actions={actions}
+      pageCount={total}
+      ariaLabel={format(t.thumbnailRail.pageActionsAria, { n: index + 1 })}
+    >
+      {button}
+    </ThumbContextMenu>
+  );
+});
+
 function VirtualThumbList({
   pages,
   current,
@@ -584,7 +701,7 @@ function VirtualThumbList({
   onScrollElementsChange: (viewport: HTMLElement | null, root: HTMLDivElement | null) => void;
   onScrollInteraction: () => void;
   onCurrentPositionChange: (position: ThumbnailOffscreenDirection) => void;
-  renderThumb: (page: Page, index: number) => React.ReactNode;
+  renderThumb: (page: Page, index: number, active: boolean) => React.ReactNode;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLElement | null>(null);
@@ -595,7 +712,8 @@ function VirtualThumbList({
     const root = rootRef.current;
     if (!viewport || !root) return;
     const scrollTop = Math.max(0, viewport.scrollTop - root.offsetTop);
-    setRange(getVisibleRange(scrollTop, pages.length, viewport.clientHeight, rowHeight));
+    const next = getVisibleRange(scrollTop, pages.length, viewport.clientHeight, rowHeight);
+    setRange((prev) => (sameRange(prev, next) ? prev : next));
 
     if (pages.length <= 0) {
       onCurrentPositionChange(null);
@@ -683,7 +801,7 @@ function VirtualThumbList({
         className="absolute right-0 left-0"
         style={{ top: i * rowHeight, height: rowHeight }}
       >
-        {renderThumb(pages[i], i)}
+        {renderThumb(pages[i], i, i === current)}
       </div>,
     );
   }
@@ -696,6 +814,11 @@ function VirtualThumbList({
 }
 
 type VisibleRange = { start: number; end: number };
+
+// Scrolling reports a range every frame; most frames stay inside the same one.
+function sameRange(a: VisibleRange, b: VisibleRange): boolean {
+  return a.start === b.start && a.end === b.end;
+}
 
 function clampVisibleRange(range: VisibleRange, current: number, count: number): VisibleRange {
   if (count <= 0) return { start: 0, end: 0 };
@@ -730,6 +853,93 @@ function getInitialVisibleRange(current: number, count: number): VisibleRange {
 function scrollBehavior(): ScrollBehavior {
   return prefersReducedMotion() ? 'auto' : 'smooth';
 }
+
+const VerticalThumb = memo(function VerticalThumb({
+  index,
+  total,
+  active,
+  page,
+  design,
+  scale,
+  thumbWidth,
+  height,
+  moduleTransition,
+  sortable,
+  actions,
+  activeRef,
+  onSelect,
+  onArrowKeyDown,
+}: {
+  index: number;
+  total: number;
+  active: boolean;
+  page: Page;
+  design?: DesignSystem;
+  scale: number;
+  thumbWidth: number;
+  height: number;
+  moduleTransition?: SlideTransition;
+  sortable: boolean;
+  actions?: ThumbnailActions;
+  activeRef: React.MutableRefObject<HTMLButtonElement | null>;
+  onSelect: (index: number) => void;
+  onArrowKeyDown: (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => void;
+}) {
+  const t = useLocale();
+  const ariaLabel = format(t.thumbnailRail.goToPageAria, { n: index + 1 });
+  const select = () => onSelect(index);
+  const onKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => onArrowKeyDown(event, index);
+  const inner = (
+    <ThumbContents
+      index={index}
+      total={total}
+      active={active}
+      page={page}
+      design={design}
+      scale={scale}
+      thumbWidth={thumbWidth}
+      height={height}
+      moduleTransition={moduleTransition}
+    />
+  );
+
+  const node = sortable ? (
+    <SortableThumb
+      index={index}
+      active={active}
+      activeRef={active ? activeRef : undefined}
+      onSelect={select}
+      onArrowKeyDown={onKeyDown}
+      ariaLabel={ariaLabel}
+    >
+      {inner}
+    </SortableThumb>
+  ) : (
+    <button
+      type="button"
+      ref={active ? activeRef : undefined}
+      onClick={select}
+      onKeyDown={onKeyDown}
+      aria-label={ariaLabel}
+      aria-current={active ? 'page' : undefined}
+      className={thumbButtonClass(active)}
+    >
+      {inner}
+    </button>
+  );
+
+  if (!actions) return node;
+  return (
+    <ThumbContextMenu
+      index={index}
+      actions={actions}
+      pageCount={total}
+      ariaLabel={format(t.thumbnailRail.pageActionsAria, { n: index + 1 })}
+    >
+      {node}
+    </ThumbContextMenu>
+  );
+});
 
 function ThumbContents({
   index,
@@ -776,6 +986,7 @@ function ThumbContents({
         >
           {pad2(index + 1)}
         </span>
+        <PageCommentBadge index={index} />
         {(hasTransition || hasSteps) && (
           <div className="flex flex-col items-end gap-0.5">
             {hasTransition && (
@@ -799,7 +1010,7 @@ function ThumbContents({
       >
         <SlideCanvas scale={scale} center={false} flat freezeMotion design={design}>
           <SlidePageProvider index={index} total={total}>
-            <PageComp />
+            <SafePage page={PageComp} />
           </SlidePageProvider>
         </SlideCanvas>
       </div>
@@ -850,6 +1061,10 @@ function ThumbContextMenu({
     <ContextMenu>
       <ContextMenuTrigger aria-label={ariaLabel} render={children as React.ReactElement} />
       <ContextMenuContent className="min-w-[180px]">
+        <ContextMenuItem onClick={() => actions.onAdd(index)}>
+          <Plus />
+          {t.thumbnailRail.addPage}
+        </ContextMenuItem>
         <ContextMenuItem onClick={() => actions.onDuplicate(index)}>
           <Copy />
           {t.thumbnailRail.duplicatePage}
@@ -886,11 +1101,21 @@ function SortableRail({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
-  const items = pages.map((_, i) => i + 1);
+  const pageCount = pages.length;
+  const items = useMemo(() => Array.from({ length: pageCount }, (_, i) => i + 1), [pageCount]);
+
+  const overId = useRef<UniqueIdentifier | null>(null);
 
   const handleDragStart = (event: DragStartEvent) => {
+    overId.current = event.active.id;
     const i = (event.active.id as number) - 1;
     if (i >= 0) onSelect(i);
+  };
+
+  const handleDragOver = ({ over }: DragOverEvent) => {
+    if (!over || over.id === overId.current) return;
+    overId.current = over.id;
+    haptic('levelChange');
   };
 
   const handleDragEnd = (event: DragEndEvent) => {
@@ -907,6 +1132,7 @@ function SortableRail({
       sensors={sensors}
       collisionDetection={closestCenter}
       onDragStart={handleDragStart}
+      onDragOver={handleDragOver}
       onDragEnd={handleDragEnd}
     >
       <SortableContext items={items} strategy={verticalListSortingStrategy}>
@@ -921,6 +1147,7 @@ function SortableThumb({
   active,
   activeRef,
   onSelect,
+  onArrowKeyDown,
   ariaLabel,
   children,
   ...rest
@@ -929,6 +1156,7 @@ function SortableThumb({
   active: boolean;
   activeRef: React.MutableRefObject<HTMLButtonElement | null> | undefined;
   onSelect: () => void;
+  onArrowKeyDown: React.KeyboardEventHandler<HTMLButtonElement>;
   ariaLabel: string;
   children: React.ReactNode;
 } & Omit<
@@ -953,6 +1181,7 @@ function SortableThumb({
       ref={setRef}
       type="button"
       onClick={onSelect}
+      onKeyDownCapture={isDragging ? undefined : onArrowKeyDown}
       aria-label={ariaLabel}
       aria-current={active ? 'page' : undefined}
       style={{

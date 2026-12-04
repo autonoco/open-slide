@@ -19,7 +19,8 @@ export type EditOp =
       prevText?: string;
     }
   | { kind: 'set-attr-asset'; attr: string; assetPath: string }
-  | { kind: 'replace-placeholder-with-image'; assetPath: string };
+  | { kind: 'replace-placeholder-with-image'; assetPath: string }
+  | { kind: 'remove-element' };
 
 export type ApplyEditResult =
   | { ok: true; source: string }
@@ -147,7 +148,7 @@ export function safeAssetIdentifier(filename: string, taken: Set<string>): strin
   return candidate;
 }
 
-function findJsxByStart(ast: t.Node, line: number, column: number): t.JSXElement | null {
+export function findJsxByStart(ast: t.Node, line: number, column: number): t.JSXElement | null {
   let hit: t.JSXElement | null = null;
   walkJsx(ast, (n) => {
     if (!t.isJSXElement(n) || !n.loc) return;
@@ -219,6 +220,11 @@ export function findElementForEdit(
   column: number,
   ops: EditOp[],
 ): { element: t.JSXElement; textProp?: string; scopedCallSite?: boolean } | null {
+  // Removal never falls back to an enclosing element: a guess would delete too much.
+  if (ops.some((op) => op.kind === 'remove-element')) {
+    const exact = findJsxByStart(ast, line, column);
+    return exact ? { element: exact } : null;
+  }
   const element = findInnermostJsxElement(ast, line, column);
   const prevText = fallbackTextForOps(ops);
   if (prevText === null) return element ? { element } : null;
@@ -261,7 +267,7 @@ export function findElementForEdit(
   return target ? { element: target } : null;
 }
 
-function buildStyleSplice(
+export function buildStyleSplice(
   source: string,
   element: t.JSXElement,
   ops: Array<{ key: string; value: string | null }>,
@@ -906,7 +912,7 @@ function collectPropCallSiteCandidates(
 
 // Smallest enclosing `arr.map((p) => …)` callback (or `.flatMap`) that
 // covers `target`. Returns the callback fn plus the array argument node.
-function findEnclosingMapCallback(
+export function findEnclosingMapCallback(
   ast: t.Node,
   target: t.Node,
 ): { fn: t.ArrowFunctionExpression | t.FunctionExpression; arrayArg: t.Expression } | null {
@@ -1096,7 +1102,7 @@ type AssetEditPlan = {
   attrSplice: Splice;
 };
 
-function planAssetImport(
+export function planAssetImport(
   ast: t.File,
   assetPath: string,
 ): { identifier: string; importSplice: Splice | null } {
@@ -1173,6 +1179,32 @@ function planReplacePlaceholder(
   return { importSplice, elementSplice: spliceRange(element, replacement) };
 }
 
+export function isJsxChild(ast: t.File, element: t.JSXElement): boolean {
+  let found = false;
+  walkJsx(ast, (n) => {
+    if ((t.isJSXElement(n) || t.isJSXFragment(n)) && n.children.includes(element)) {
+      found = true;
+      return 'stop';
+    }
+  });
+  return found;
+}
+
+// Outside a JSX parent (`return`, `&&`, ternary, array) the element is an
+// expression, so it becomes `null` instead of leaving a hole.
+function planRemoveElement(ast: t.File, source: string, element: t.JSXElement): Splice {
+  if (!isJsxChild(ast, element)) return spliceRange(element, 'null');
+  const start = element.start ?? 0;
+  const end = element.end ?? 0;
+  const lineStart = source.lastIndexOf('\n', start - 1) + 1;
+  const newline = source.indexOf('\n', end);
+  const lineEnd = newline === -1 ? source.length : newline;
+  if (source.slice(lineStart, start).trim() || source.slice(end, lineEnd).trim()) {
+    return { from: start, to: end, text: '' };
+  }
+  return { from: lineStart, to: newline === -1 ? lineEnd : newline + 1, text: '' };
+}
+
 export function applyEdit(
   source: string,
   line: number,
@@ -1200,6 +1232,10 @@ export function planEdit(
   const element = exactLocation ? findJsxByStart(ast, line, column) : target?.element;
   const selectedProp = textProp ?? target?.textProp;
   if (!element) return { ok: false, status: 422, error: 'no JSX element at location' };
+
+  if (ops.some((op) => op.kind === 'remove-element')) {
+    return { ok: true, splices: [planRemoveElement(ast, source, element)] };
+  }
 
   const splices: Splice[] = [];
 
