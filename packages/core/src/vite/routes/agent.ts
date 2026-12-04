@@ -14,6 +14,7 @@ import { createSessionStore, type SessionStore } from '../../agent/store.ts';
 import {
   type AgentStreamEvent,
   type AgentTurnContext,
+  type HostedAgentAccess,
   isAgentEffort,
   isAgentPermissionMode,
   isAgentProviderId,
@@ -29,6 +30,7 @@ import {
   slugifyTitle,
 } from '../../editing/slide-ops.ts';
 import { readManifest, writeManifest } from '../../files/folders.ts';
+import { hostedAgentAccess, hostedAgentSlug, isHostedWorkspace } from '../../http/hosted-agent.ts';
 import { isLoopbackRequest, validateMutationRequest } from '../../http/request-guard.ts';
 import { SHUTDOWN_GRACE_MS } from '../../supervision.ts';
 import { invalidateSlidesModule } from '../open-slide-plugin.ts';
@@ -181,11 +183,16 @@ class ClosingError extends Error {}
 // Returns what must finish before the server is gone, since a debounced
 // session save nobody waits for is cut off when the process exits.
 export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () => Promise<void> {
-  const providers = createProviders();
+  const hosted = isHostedWorkspace();
+  const providers = createProviders(hosted);
   const store = createSessionStore({
     file: path.join(ctx.userCwd, 'node_modules', '.open-slide', 'agent-sessions.json'),
   });
-  const broadcast = createAgentBroadcast(server.ws, ctx.agentEnabled);
+  const broadcast = createAgentBroadcast(server.ws, {
+    enabled: ctx.agentEnabled,
+    hosted,
+    sessions: store.list(),
+  });
   let closed: Promise<void> | null = null;
 
   const runner: AgentRunner = createAgentRunner({
@@ -194,10 +201,10 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
     store,
     providers,
     onTurnEnd: (turn) =>
-      renamePlaceholderDeck(server, ctx, store, broadcast, () => closed !== null, turn),
+      renamePlaceholderDeck(server, ctx, store, broadcast.send, () => closed !== null, turn),
   });
 
-  store.subscribe(broadcast);
+  store.subscribe(broadcast.send);
   const close = () => {
     closed ??= (async () => {
       // A turn that ignores its abort must not keep the server from closing.
@@ -226,15 +233,26 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
     const segments = url.pathname.split('/').filter(Boolean);
 
     // The agent runs commands in the workspace, so only this machine may drive
-    // it, even when the dev server listens on the network.
-    const enabled = ctx.agentEnabled && isLoopbackRequest(req);
+    // it, even when the dev server listens on the network. A hosted workspace
+    // instead answers only for the person the registry forwarded, and each
+    // person sees only their own sessions.
+    const access: HostedAgentAccess | null = hosted ? hostedAgentAccess(req) : null;
+    const enabled = ctx.agentEnabled && (hosted ? access !== null : isLoopbackRequest(req));
+    const member = access?.member ?? null;
+    const owned = (s: { member?: string }) => (s.member ?? null) === member;
 
     try {
       if (method === 'GET' && url.pathname === '/status') {
         res.setHeader('cache-control', 'no-store');
         if (!enabled) return json(res, 200, { enabled: false, packageManager: '', providers: [] });
         const pm = await detectPackageManager(ctx.userCwd);
-        return json(res, 200, await agentStatus(ctx.userCwd, providers, pm));
+        const status = await agentStatus(ctx.userCwd, providers, pm);
+        // The panel names the person's own agent, not the runtime behind it.
+        const slug = access ? hostedAgentSlug(access) : null;
+        if (slug) {
+          for (const p of status.providers) if (p.id === 'openclaw') p.name = slug;
+        }
+        return json(res, 200, status);
       }
 
       if (!enabled) return json(res, 404, { error: 'agent panel disabled' });
@@ -245,8 +263,9 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
         if (!guard.ok) return json(res, guard.status, { error: guard.error });
         const body = (await readBody(req, AGENT_BODY_LIMIT)) as { provider?: unknown };
         assertOpen();
-        if (!isAgentProviderId(body.provider)) return json(res, 400, { error: 'invalid provider' });
-        const provider = providers[body.provider];
+        const provider = isAgentProviderId(body.provider) ? providers[body.provider] : undefined;
+        if (!provider) return json(res, 400, { error: 'invalid provider' });
+        if (provider.builtIn) return json(res, 200, { ok: true });
         const pm = await detectPackageManager(ctx.userCwd);
         const pkg = provider.sdkPackage;
         let install = installsInFlight.get(pkg);
@@ -260,7 +279,7 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
 
       if (method === 'GET' && url.pathname === '/sessions') {
         res.setHeader('cache-control', 'no-store');
-        return json(res, 200, { sessions: store.list(), rev: store.rev() });
+        return json(res, 200, { sessions: store.list().filter(owned), rev: store.rev() });
       }
 
       if (method === 'POST' && url.pathname === '/sessions') {
@@ -271,17 +290,19 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
           slideId?: unknown;
         };
         assertOpen();
-        if (!isAgentProviderId(body.provider)) return json(res, 400, { error: 'invalid provider' });
+        if (!isAgentProviderId(body.provider) || !providers[body.provider]) {
+          return json(res, 400, { error: 'invalid provider' });
+        }
         const slideId =
           typeof body.slideId === 'string' && SLIDE_ID_RE.test(body.slideId) ? body.slideId : null;
-        return json(res, 200, store.create(body.provider, slideId));
+        return json(res, 200, store.create(body.provider, slideId, member));
       }
 
       if (segments[0] === 'sessions' && segments[1]) {
         const id = segments[1];
         const action = segments[2];
         const session = store.get(id);
-        if (!session) return json(res, 404, { error: 'session not found' });
+        if (!session || !owned(session)) return json(res, 404, { error: 'session not found' });
 
         if (method === 'GET' && !action) {
           res.setHeader('cache-control', 'no-store');
@@ -327,6 +348,7 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
             model: parseModel(body.model),
             effort: isAgentEffort(body.effort) ? body.effort : null,
             edit: typeof body.edit === 'string' ? body.edit : undefined,
+            hosted: access ?? undefined,
           });
           return json(res, 202, { ok: true });
         }
@@ -346,7 +368,8 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
           if (typeof body.itemId !== 'string' || !payload) {
             return json(res, 400, { error: 'invalid response' });
           }
-          const ok = runner.respond(id, body.itemId, payload, parseTurnSettings(body));
+          const settings = { ...parseTurnSettings(body), ...(access ? { hosted: access } : {}) };
+          const ok = runner.respond(id, body.itemId, payload, settings);
           return json(res, ok ? 200 : 409, ok ? { ok } : { error: 'nothing pending' });
         }
       }
