@@ -16,6 +16,7 @@ it('ships the browser editor transforms in the published package', () => {
       'src/editing/batch-edit.ts',
       'src/editing/babel-walk.ts',
       'src/editing/edit-ops.ts',
+      'src/editing/structure-ops.ts',
       'src/app/lib/text-diff.ts',
     ]),
   );

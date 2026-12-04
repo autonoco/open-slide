@@ -120,7 +120,7 @@ export default async function HomePage() {
         <Hero />
         <HowItWorks />
         <Features />
-        <UsedBy />
+        <UsedBy githubStars={githubStars} />
         <FAQ />
         <GetStarted />
       </main>
