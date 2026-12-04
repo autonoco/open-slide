@@ -31,6 +31,7 @@
     "src/editing/babel-walk.ts",
     "src/editing/batch-edit.ts",
     "src/editing/edit-ops.ts",
+    "src/editing/structure-ops.ts",
     "src/locale",
     "src/agent/prompt.ts",
     "src/agent/provider.ts",
