@@ -1,5 +1,31 @@
 import * as gateway from '@openclaw/gateway-client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+// A stand-in for the published client's socket, so a whole turn runs without a box.
+const fakeGateway = vi.hoisted(() => ({
+  requests: [] as { method: string; params: unknown }[],
+  answer: (_method: string): Promise<unknown> => new Promise(() => {}),
+  client: null as null | { opts: { onEvent: (evt: unknown) => void } },
+}));
+
+vi.mock('@openclaw/gateway-client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@openclaw/gateway-client')>();
+  class GatewayClient {
+    constructor(readonly opts: { onHelloOk: () => void; onEvent: (evt: unknown) => void }) {
+      fakeGateway.client = this;
+    }
+    start() {
+      queueMicrotask(() => this.opts.onHelloOk());
+    }
+    stop() {}
+    request(method: string, params: unknown) {
+      fakeGateway.requests.push({ method, params });
+      return fakeGateway.answer(method);
+    }
+  }
+  return { ...actual, GatewayClient };
+});
+
 import type { ProviderEvent, ProviderRunOptions } from '../provider.ts';
 import {
   createOpenClawProvider,
@@ -38,6 +64,9 @@ function options(overrides: Partial<ProviderRunOptions> = {}) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  fakeGateway.requests = [];
+  fakeGateway.answer = () => new Promise(() => {});
+  fakeGateway.client = null;
 });
 
 describe('createTurnReducer', () => {
@@ -157,8 +186,12 @@ describe('createOpenClawProvider', () => {
     await expect(createOpenClawProvider().run(opts)).rejects.toThrow(
       'The agent chat refused this workspace (403, CHAT_TICKET_FORBIDDEN: grant expired).',
     );
-    const sessionKey = (events[0] as { id: string }).id;
-    expect(events).toEqual([{ type: 'session-id', id: sessionKey }]);
+    // A refused ticket keeps no key, so a resend opens a new session with its instructions.
+    expect(events).toEqual([]);
+    const sent = JSON.parse(
+      (fetch.mock.calls[0] as unknown as [string, RequestInit])[1].body as string,
+    );
+    const sessionKey = sent.session_key as string;
     expect(sessionKey).toMatch(/^desk-chat:user_a:[0-9a-f-]{36}$/);
     expect(fetch).toHaveBeenCalledWith(
       access.chatUrl,
@@ -167,6 +200,60 @@ describe('createOpenClawProvider', () => {
         body: JSON.stringify({ grant: 'grant', session_key: sessionKey }),
       }),
     );
+  });
+
+  const ticketed = () =>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ socket_url: 'wss://box.example.com/chat?t=ticket' })),
+    );
+
+  it('keeps the session key once the agent accepts the first message', async () => {
+    ticketed();
+    fakeGateway.answer = async (method) => (method === 'chat.send' ? { runId: 'r1' } : {});
+    const { opts, events } = options({ hosted: access });
+    const run = createOpenClawProvider().run(opts);
+    await vi.waitFor(() => expect(events).toHaveLength(1));
+    const sessionKey = (events[0] as { id: string }).id;
+    expect(events).toEqual([{ type: 'session-id', id: sessionKey }]);
+    expect(fakeGateway.requests[0]).toMatchObject({ method: 'chat.send', params: { sessionKey } });
+    fakeGateway.client?.opts.onEvent(chat('r1', 'final', 'Done'));
+    await run;
+    expect(events.at(-1)).toEqual({ type: 'result', durationMs: null, costUsd: null });
+  });
+
+  it('stops the whole session when Stop comes before chat.send answers', async () => {
+    ticketed();
+    const controller = new AbortController();
+    const { opts, events } = options({ hosted: access, signal: controller.signal });
+    fakeGateway.answer = async (method) => {
+      if (method === 'chat.abort') return { ok: true };
+      return new Promise(() => {});
+    };
+    const run = createOpenClawProvider().run(opts);
+    await vi.waitFor(() => expect(fakeGateway.requests).toHaveLength(1));
+    const sessionKey = (fakeGateway.requests[0]?.params as { sessionKey?: string })?.sessionKey;
+    controller.abort();
+    await run;
+    expect(fakeGateway.requests[1]).toEqual({ method: 'chat.abort', params: { sessionKey } });
+    expect(events).toEqual([]);
+  });
+
+  it('stops only its own run once chat.send answered', async () => {
+    ticketed();
+    const controller = new AbortController();
+    const resume = openclawSessionKey('user_a');
+    const { opts } = options({ hosted: access, resume, signal: controller.signal });
+    fakeGateway.answer = async (method) => (method === 'chat.send' ? { runId: 'r1' } : {});
+    const run = createOpenClawProvider().run(opts);
+    await vi.waitFor(() => expect(fakeGateway.requests).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort();
+    await run;
+    expect(fakeGateway.requests[1]).toEqual({
+      method: 'chat.abort',
+      params: { sessionKey: resume, runId: 'r1' },
+    });
   });
 
   it('resumes the session it opened before', async () => {

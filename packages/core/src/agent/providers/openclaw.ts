@@ -180,6 +180,7 @@ function runTurn(
   sessionKey: string,
   message: string,
   opts: ProviderRunOptions,
+  onAccepted: () => void,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const turn = createTurnReducer(mod, opts);
@@ -195,10 +196,12 @@ function runTurn(
       else resolve();
     };
     const onAbort = () => {
+      if (!client) return settle();
+      // Before `chat.send` answers there is no run id yet; a session-wide abort stops
+      // whatever this session has queued or running.
       const runId = turn.runId;
-      if (!client || runId === null) return settle();
       client
-        .request('chat.abort', { sessionKey, runId })
+        .request('chat.abort', runId === null ? { sessionKey } : { sessionKey, runId })
         .catch((err: unknown) => console.error('[open-slide] OpenClaw chat.abort failed:', err))
         .finally(() => settle());
     };
@@ -221,6 +224,7 @@ function runTurn(
             const runId =
               isRecord(result) && typeof result.runId === 'string' ? result.runId : null;
             if (runId === null) throw new Error('The agent accepted the message without a run id.');
+            onAccepted();
             if (turn.started(runId) === 'done') settle();
           })
           .catch((err: unknown) => settle(err instanceof Error ? err : new Error(String(err))));
@@ -252,13 +256,16 @@ export function createOpenClawProvider(): AgentProvider {
       const access = opts.hosted;
       if (!access) throw new Error('The workspace agent is only available in a hosted workspace.');
       const sessionKey = opts.resume ?? openclawSessionKey(access.member);
-      if (!opts.resume) opts.emit({ type: 'session-id', id: sessionKey });
       const socketUrl = await openTicket(access, sessionKey, opts.signal);
       const mod = (await import(GATEWAY_CLIENT_PACKAGE)) as GatewayClientModule;
       const message = opts.resume
         ? opts.prompt
         : `${hostedAppInstructions(access.app)}\n\n${opts.systemPromptAppend}\n\n${opts.prompt}`;
-      await runTurn(mod, socketUrl, sessionKey, message, opts);
+      // The key is kept only once the agent has the first message: a kept key means its
+      // instructions were delivered, so a resend after a failure starts a new session.
+      await runTurn(mod, socketUrl, sessionKey, message, opts, () => {
+        if (!opts.resume) opts.emit({ type: 'session-id', id: sessionKey });
+      });
     },
   };
 }

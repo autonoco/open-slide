@@ -186,7 +186,14 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
   const hosted = isHostedWorkspace();
   const providers = createProviders(hosted);
   const store = createSessionStore({
-    file: path.join(ctx.userCwd, 'node_modules', '.open-slide', 'agent-sessions.json'),
+    // Hosted transcripts are per member; a server from before member isolation reads only
+    // the local file, so it can never serve them to another caller.
+    file: path.join(
+      ctx.userCwd,
+      'node_modules',
+      '.open-slide',
+      hosted ? 'agent-sessions.hosted.json' : 'agent-sessions.json',
+    ),
   });
   const broadcast = createAgentBroadcast(server.ws, {
     enabled: ctx.agentEnabled,

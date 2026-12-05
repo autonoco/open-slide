@@ -98,8 +98,8 @@ function setup() {
     return sent.done;
   };
 
-  const saved = async () => {
-    const file = path.join(dir, 'node_modules', '.open-slide', 'agent-sessions.json');
+  const saved = async (name = 'agent-sessions.json') => {
+    const file = path.join(dir, 'node_modules', '.open-slide', name);
     return (JSON.parse(await readFile(file, 'utf8')) as { sessions: AgentSession[] }).sessions;
   };
 
@@ -269,6 +269,17 @@ describe('agent routes in a hosted workspace', () => {
       grant: 'grant-user_a',
       chatUrl: 'https://api.example.com/v1/agents/sarah-greene/chat/app-ticket',
     });
+  });
+
+  it('saves member transcripts apart from the file a local server reads', async () => {
+    vi.stubEnv('VITE_BUTTONS_HOSTED', 'true');
+    const { close, post, saved } = setup();
+    const session = (await post('/sessions', { provider: 'openclaw' }, member('user_a'))).body;
+    await close();
+    expect(await saved('agent-sessions.hosted.json')).toMatchObject([
+      { id: session.id, member: 'user_a' },
+    ]);
+    await expect(saved()).rejects.toThrow('ENOENT');
   });
 
   it('keeps the loopback-only rule on a local dev server, whatever the headers say', async () => {
