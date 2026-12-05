@@ -230,9 +230,6 @@ importers:
       '@fontsource-variable/geist':
         specifier: ^5.3.0
         version: 5.3.0
-      '@openclaw/gateway-client':
-        specifier: 2026.12.1
-        version: 2026.12.1
       '@tailwindcss/vite':
         specifier: ^4.3.5
         version: 4.3.5(vite@8.4.0(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
@@ -321,6 +318,10 @@ importers:
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
+    optionalDependencies:
+      '@openclaw/gateway-client':
+        specifier: 2026.12.1
+        version: 2026.12.1
 
   packages/core/e2e/fixture:
     dependencies:
@@ -6795,7 +6796,8 @@ snapshots:
 
   '@noble/hashes@1.8.0': {}
 
-  '@noble/hashes@2.4.0': {}
+  '@noble/hashes@2.4.0':
+    optional: true
 
   '@nodelib/fs.scandir@2.1.5':
     dependencies:
@@ -6895,10 +6897,12 @@ snapshots:
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
+    optional: true
 
   '@openclaw/gateway-protocol@2026.12.1':
     dependencies:
       typebox: 1.4.3
+    optional: true
 
   '@opentelemetry/api@1.10.0': {}
 
@@ -9403,7 +9407,8 @@ snapshots:
 
   ipaddr.js@1.9.1: {}
 
-  ipaddr.js@2.5.0: {}
+  ipaddr.js@2.5.0:
+    optional: true
 
   is-alphabetical@2.0.1: {}
 
@@ -11198,7 +11203,8 @@ snapshots:
       media-typer: 1.1.1
       mime-types: 3.0.2
 
-  typebox@1.4.3: {}
+  typebox@1.4.3:
+    optional: true
 
   typescript@6.0.3: {}
 
@@ -11478,7 +11484,8 @@ snapshots:
 
   wrappy@1.0.2: {}
 
-  ws@8.22.0: {}
+  ws@8.22.0:
+    optional: true
 
   xmlbuilder@15.1.1: {}
 

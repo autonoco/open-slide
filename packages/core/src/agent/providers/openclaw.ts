@@ -218,6 +218,8 @@ function runTurn(
         if (turn.event(evt as GatewayEvent) === 'done') settle();
       },
       onHelloOk: () => {
+        // Stop during the handshake already queued a chat.abort; the message must not follow it.
+        if (settled || opts.signal.aborted) return;
         client
           ?.request('chat.send', { sessionKey, message, idempotencyKey: randomUUID() })
           .then((result) => {

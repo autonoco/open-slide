@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const fakeGateway = vi.hoisted(() => ({
   requests: [] as { method: string; params: unknown }[],
   answer: (_method: string): Promise<unknown> => new Promise(() => {}),
+  autoHello: true,
   client: null as null | { opts: { onEvent: (evt: unknown) => void } },
 }));
 
@@ -15,7 +16,7 @@ vi.mock('@openclaw/gateway-client', async (importOriginal) => {
       fakeGateway.client = this;
     }
     start() {
-      queueMicrotask(() => this.opts.onHelloOk());
+      if (fakeGateway.autoHello) queueMicrotask(() => this.opts.onHelloOk());
     }
     stop() {}
     request(method: string, params: unknown) {
@@ -67,6 +68,7 @@ afterEach(() => {
   fakeGateway.requests = [];
   fakeGateway.answer = () => new Promise(() => {});
   fakeGateway.client = null;
+  fakeGateway.autoHello = true;
 });
 
 describe('createTurnReducer', () => {
@@ -237,6 +239,20 @@ describe('createOpenClawProvider', () => {
     await run;
     expect(fakeGateway.requests[1]).toEqual({ method: 'chat.abort', params: { sessionKey } });
     expect(events).toEqual([]);
+  });
+
+  it('sends no message when Stop comes during the handshake', async () => {
+    ticketed();
+    fakeGateway.autoHello = false;
+    fakeGateway.answer = async () => ({ ok: true });
+    const controller = new AbortController();
+    const { opts } = options({ hosted: access, signal: controller.signal });
+    const run = createOpenClawProvider().run(opts);
+    await vi.waitFor(() => expect(fakeGateway.client).not.toBeNull());
+    controller.abort();
+    (fakeGateway.client as unknown as { opts: { onHelloOk: () => void } }).opts.onHelloOk();
+    await run;
+    expect(fakeGateway.requests.map((r) => r.method)).toEqual(['chat.abort']);
   });
 
   it('stops only its own run once chat.send answered', async () => {
