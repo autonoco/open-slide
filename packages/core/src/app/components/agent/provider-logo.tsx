@@ -1,3 +1,4 @@
+import { Contact } from 'lucide-react';
 import type { SVGProps } from 'react';
 import type { AgentProviderId } from '../../../agent/types';
 
@@ -30,5 +31,7 @@ export function ProviderLogo({
   provider,
   ...props
 }: { provider: AgentProviderId } & SVGProps<SVGSVGElement>) {
+  // The workspace's own agent is a person in the product, not a vendor mark.
+  if (provider === 'openclaw') return <Contact aria-hidden="true" {...(props as object)} />;
   return provider === 'claude' ? <ClaudeLogo {...props} /> : <OpenAILogo {...props} />;
 }

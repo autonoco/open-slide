@@ -13,6 +13,7 @@ import type {
   AgentProviderId,
   AgentQuestion,
   AgentTurnContext,
+  HostedAgentAccess,
   RespondPayload,
 } from './types.ts';
 
@@ -28,10 +29,12 @@ type SendOptions = {
   // A user message to replace: the transcript is cut back to it and the
   // turn runs again from there with the new text.
   edit?: string;
+  // The hosted person this request came from; each request brings a fresh grant.
+  hosted?: HostedAgentAccess;
 };
 
 export type TurnSettings = Partial<
-  Pick<SendOptions, 'context' | 'permissionMode' | 'model' | 'effort'>
+  Pick<SendOptions, 'context' | 'permissionMode' | 'model' | 'effort' | 'hosted'>
 >;
 
 export type TurnEnd = { sessionId: string; userItemId: string };
@@ -51,7 +54,7 @@ export function createAgentRunner(opts: {
   userCwd: string;
   writableRoots: string[];
   store: SessionStore;
-  providers: Record<AgentProviderId, AgentProvider>;
+  providers: Partial<Record<AgentProviderId, AgentProvider>>;
   onTurnEnd?: (turn: TurnEnd) => void | Promise<void>;
 }) {
   const { userCwd, writableRoots, store, providers, onTurnEnd } = opts;
@@ -74,6 +77,7 @@ export function createAgentRunner(opts: {
     if (!text) throw new Error('empty prompt');
 
     const provider = providers[session.provider];
+    if (!provider) throw new Error(`${session.provider} is not available on this server`);
     let context = options.context;
     let promptText = text;
     let resumeAt: string | null = null;
@@ -300,6 +304,7 @@ export function createAgentRunner(opts: {
         emit,
         askUser,
         requestPermission,
+        hosted: options.hosted ?? null,
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;

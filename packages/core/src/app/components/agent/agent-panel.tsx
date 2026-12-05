@@ -337,17 +337,20 @@ export function AgentPanel({
             }
             context={chips}
             controls={
-              <>
-                <ModelMenu
-                  status={status}
-                  providerId={provider?.id ?? null}
-                  model={model}
-                  effort={effort}
-                  modelChoices={modelChoices}
-                  onManage={() => setManage(true)}
-                />
-                <PermissionMenu mode={permissionMode} providerId={provider?.id ?? null} />
-              </>
+              // The workspace agent runs under its own model and approval policy.
+              provider?.id === 'openclaw' ? null : (
+                <>
+                  <ModelMenu
+                    status={status}
+                    providerId={provider?.id ?? null}
+                    model={model}
+                    effort={effort}
+                    modelChoices={modelChoices}
+                    onManage={() => setManage(true)}
+                  />
+                  <PermissionMenu mode={permissionMode} providerId={provider?.id ?? null} />
+                </>
+              )
             }
             textareaRef={textareaRef}
           />

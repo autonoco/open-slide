@@ -1,4 +1,4 @@
-export const AGENT_PROVIDER_IDS = ['claude', 'codex'] as const;
+export const AGENT_PROVIDER_IDS = ['claude', 'codex', 'openclaw'] as const;
 
 export type AgentProviderId = (typeof AGENT_PROVIDER_IDS)[number];
 
@@ -109,6 +109,8 @@ type AgentSessionStatus = 'idle' | 'running';
 export type AgentSessionSummary = {
   id: string;
   provider: AgentProviderId;
+  // The signed-in person a hosted workspace's session belongs to; absent on a local dev server.
+  member?: string;
   title: string;
   createdAt: string;
   updatedAt: string;
@@ -138,6 +140,11 @@ export type RespondPayload =
   | { answers: Record<string, string> }
   | { allow: boolean }
   | { cancel: true };
+
+// What a hosted workspace forwards with each request for its signed-in person: who they are, the
+// app id, and a short-lived grant the registry exchanges at `chatUrl` for a ticket into one of their
+// own agent chat sessions.
+export type HostedAgentAccess = { member: string; app: string; grant: string; chatUrl: string };
 
 export const AGENT_EVENT = 'open-slide:agent';
 

@@ -9,6 +9,19 @@ async function providerStatus(
   userCwd: string,
   provider: AgentProvider,
 ): Promise<AgentProviderStatus> {
+  if (provider.builtIn) {
+    return {
+      id: provider.id,
+      name: provider.name,
+      sdkPackage: provider.sdkPackage,
+      sdkVersion: null,
+      cliCommand: provider.cliCommand,
+      cliFound: false,
+      cliVersion: null,
+      ready: true,
+      models: await provider.models(),
+    };
+  }
   const sdk = resolveAgentPackage(userCwd, provider.sdkPackage);
   const cliPath = findOnPath(provider.cliCommand);
   const [cliVersion, models] = await Promise.all([
@@ -30,11 +43,13 @@ async function providerStatus(
 
 export async function agentStatus(
   userCwd: string,
-  providers: Record<AgentProviderId, AgentProvider>,
+  providers: Partial<Record<AgentProviderId, AgentProvider>>,
   packageManager: PackageManager,
 ): Promise<AgentStatus> {
   const list = await Promise.all(
-    Object.values(providers).map((provider) => providerStatus(userCwd, provider)),
+    Object.values(providers).flatMap((provider) =>
+      provider ? [providerStatus(userCwd, provider)] : [],
+    ),
   );
   return { enabled: true, packageManager, providers: list };
 }

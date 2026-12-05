@@ -24,7 +24,12 @@ vi.mock('../../agent/providers/index.ts', () => {
     models: async () => [],
     run: (opts) => fixture.run(opts),
   };
-  return { createProviders: () => ({ claude: provider, codex: provider }) };
+  return {
+    createProviders: (hosted?: boolean) =>
+      hosted
+        ? { openclaw: { ...provider, id: 'openclaw', builtIn: true } }
+        : { claude: provider, codex: provider },
+  };
 });
 
 type Handler = (req: Connect.IncomingMessage, res: ServerResponse, next: () => void) => unknown;
@@ -37,6 +42,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -56,12 +62,16 @@ function setup() {
   );
 
   // The body is sent by `end`, so a test can hold a request open mid-upload.
-  const request = (method: string, url: string) => {
+  const request = (
+    method: string,
+    url: string,
+    from: { headers?: Record<string, string>; remoteAddress?: string } = {},
+  ) => {
     const req = Object.assign(new PassThrough(), {
       method,
       url,
-      headers: { 'content-type': 'application/json' },
-      socket: { remoteAddress: '127.0.0.1' },
+      headers: { 'content-type': 'application/json', ...from.headers },
+      socket: { remoteAddress: from.remoteAddress ?? '127.0.0.1' },
     });
     const response = { status: 0, body: {} as Record<string, unknown> };
     const res = {
@@ -82,18 +92,24 @@ function setup() {
     return { req, end: (body: unknown) => req.end(JSON.stringify(body)), done };
   };
 
-  const post = (url: string, body: unknown) => {
-    const sent = request('POST', url);
+  const post = (url: string, body: unknown, from?: Parameters<typeof request>[2]) => {
+    const sent = request('POST', url, from);
     sent.end(body);
     return sent.done;
   };
 
-  const saved = async () => {
-    const file = path.join(dir, 'node_modules', '.open-slide', 'agent-sessions.json');
+  const saved = async (name = 'agent-sessions.json') => {
+    const file = path.join(dir, 'node_modules', '.open-slide', name);
     return (JSON.parse(await readFile(file, 'utf8')) as { sessions: AgentSession[] }).sessions;
   };
 
-  return { close, request, post, saved };
+  const get = (url: string, from?: Parameters<typeof request>[2]) => {
+    const sent = request('GET', url, from);
+    sent.req.end();
+    return sent.done;
+  };
+
+  return { close, request, post, get, saved };
 }
 
 describe('agent routes on close', () => {
@@ -190,5 +206,85 @@ describe('agent routes on close', () => {
     const [stored] = await saved();
     expect(stored?.slideId).toBe('untitled');
     expect(existsSync(deck)).toBe(true);
+  });
+});
+
+describe('agent routes in a hosted workspace', () => {
+  const member = (id: string) => ({
+    remoteAddress: '10.0.0.7',
+    headers: {
+      'x-buttons-member': id,
+      'x-buttons-app': 'slides',
+      'x-buttons-agent-grant': `grant-${id}`,
+      'x-buttons-agent-chat': 'https://api.example.com/v1/agents/sarah-greene/chat/app-ticket',
+    },
+  });
+
+  it('answers only for a forwarded member, never for loopback', async () => {
+    vi.stubEnv('VITE_BUTTONS_HOSTED', 'true');
+    const { get, post } = setup();
+    expect((await get('/status')).body).toMatchObject({ enabled: false, providers: [] });
+    expect((await get('/sessions')).status).toBe(404);
+    expect((await post('/sessions', { provider: 'openclaw' })).status).toBe(404);
+
+    const status = await get('/status', member('user_a'));
+    expect(status.body.providers).toMatchObject([
+      { id: 'openclaw', name: 'sarah-greene', ready: true },
+    ]);
+  });
+
+  it('offers only the workspace agent', async () => {
+    vi.stubEnv('VITE_BUTTONS_HOSTED', 'true');
+    const { post } = setup();
+    expect((await post('/sessions', { provider: 'claude' }, member('user_a'))).status).toBe(400);
+    expect((await post('/install', { provider: 'openclaw' }, member('user_a'))).body).toEqual({
+      ok: true,
+    });
+  });
+
+  it("keeps each member's sessions to themselves and runs turns with their access", async () => {
+    vi.stubEnv('VITE_BUTTONS_HOSTED', 'true');
+    const run = vi.fn<AgentProvider['run']>(async () => {});
+    fixture.run = run;
+    const { get, post } = setup();
+    const session = (await post('/sessions', { provider: 'openclaw' }, member('user_a'))).body;
+    expect(session.member).toBe('user_a');
+
+    expect((await get('/sessions', member('user_b'))).body.sessions).toEqual([]);
+    expect((await get(`/sessions/${session.id}`, member('user_b'))).status).toBe(404);
+    expect(
+      (await post(`/sessions/${session.id}/messages`, { text: 'go' }, member('user_b'))).status,
+    ).toBe(404);
+
+    expect((await get('/sessions', member('user_a'))).body.sessions).toMatchObject([
+      { id: session.id },
+    ]);
+    expect(
+      (await post(`/sessions/${session.id}/messages`, { text: 'go' }, member('user_a'))).status,
+    ).toBe(202);
+    await vi.waitFor(() => expect(run).toHaveBeenCalled());
+    expect(run.mock.calls[0]?.[0].hosted).toEqual({
+      member: 'user_a',
+      app: 'slides',
+      grant: 'grant-user_a',
+      chatUrl: 'https://api.example.com/v1/agents/sarah-greene/chat/app-ticket',
+    });
+  });
+
+  it('saves member transcripts apart from the file a local server reads', async () => {
+    vi.stubEnv('VITE_BUTTONS_HOSTED', 'true');
+    const { close, post, saved } = setup();
+    const session = (await post('/sessions', { provider: 'openclaw' }, member('user_a'))).body;
+    await close();
+    expect(await saved('agent-sessions.hosted.json')).toMatchObject([
+      { id: session.id, member: 'user_a' },
+    ]);
+    await expect(saved()).rejects.toThrow('ENOENT');
+  });
+
+  it('keeps the loopback-only rule on a local dev server, whatever the headers say', async () => {
+    const { get } = setup();
+    expect((await get('/status', member('user_a'))).body).toMatchObject({ enabled: false });
+    expect((await get('/status')).body).toMatchObject({ enabled: true });
   });
 });
