@@ -19,11 +19,12 @@ The default is a system font stack — prefer it. When a deck genuinely needs a 
   }
   ```
 
-- **Create-or-update, never create-if-missing.** HMR re-runs the module but leaves the previous `<link>` / `<style>` in the document, so an `if (!document.getElementById(id)) { … }` guard skips the new content and edits don't show up until a full reload. The same shape applies to any `<style>` you inject for `@keyframes`:
+- **Create-or-update, never create-if-missing.** HMR re-runs the module but leaves the previous `<link>` / `<style>` in the document, so an `if (!document.getElementById(id)) { … }` guard skips the new content and edits don't show up until a full reload. The same shape applies to any `<style>` you inject for `@keyframes`. Suffix keyframe names with the slide id too: every slide's styles share one document, so two slides defining `rise` would override each other.
 
   ```tsx
   const STYLE_ID = 'osd-styles-q2-roadmap';
-  const css = `@keyframes rise { from { opacity: 0 } to { opacity: 1 } }`;
+  const css = `@keyframes rise-q2-roadmap { from { opacity: 0 } to { opacity: 1 } }`;
+  // use the same name: animation: 'rise-q2-roadmap 600ms ease-out both'
   if (typeof document !== 'undefined') {
     let style = document.getElementById(STYLE_ID);
     if (!style) {
@@ -36,4 +37,4 @@ The default is a system font stack — prefer it. When a deck genuinely needs a 
   ```
 
 - **List only the weights you actually use.** Each extra weight multiplies the number of `@font-face` rules.
-- **CJK fonts are large.** A Google Fonts CJK family registers hundreds of `unicode-range` subset faces (Noto Sans TC ≈ 105 subsets × each weight), and PDF export waits on fonts before printing. If the deck's text is fixed, add `&text=<unique chars>` to the URL to request a tiny single-face subset instead of the full set.
+- **CJK fonts are large.** A Google Fonts CJK family registers hundreds of `unicode-range` subset faces (Noto Sans TC ≈ 105 subsets × each weight), and PDF export waits on fonts before printing. If the deck's text is fixed, add `&text=<unique chars>` to the URL to request a tiny single-face subset instead of the full set. Percent-encode the characters first (`encodeURIComponent`): an unencoded `&`, `#`, `+`, `%` or space cuts or changes the subset.

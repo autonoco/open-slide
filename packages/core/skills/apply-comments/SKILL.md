@@ -37,7 +37,7 @@ Your job: read those markers, perform the described edits, and delete the marker
    - Run the regex above against the whole file.
    - For each match, base64url-decode `text` and `JSON.parse` it to get `{ note, hint?, rect?, page? }`.
    - Record each hit as `{ id, lineIndex (0-based), note, hint, rect, page }`.
-   - If there are no markers, tell the user and stop.
+   - If a slide has no markers, note its id for the report and move on to the next target slide. Stop early only when it was the one slide the user named.
 
 3. **Understand each comment in context.**
    - The targeted JSX element is the **enclosing** element of the marker — i.e. read upward from the marker line until you reach the unclosed JSX opening tag whose body the marker lives in. That element is the target. (For self-closing elements like `<img />`, the inspector hoists the marker to the nearest non-self-closing ancestor; in that case the comment usually refers to a child of the enclosing element rather than the enclosing element itself — use the `note` text to disambiguate.)
@@ -59,7 +59,7 @@ Your job: read those markers, perform the described edits, and delete the marker
    - If the dev server is running, screenshot each edited page via `/s/<id>/preview?p=N` to confirm the change looks right — see **Previewing a page visually** in `slide-authoring`.
 
 7. **Report.**
-   - Summarise: `N applied, M skipped` plus a one-line description of each change (including the slide id).
+   - Summarise: `N applied, M skipped` plus a one-line description of each change (including the slide id), and list the slides that had no markers.
 
 ## base64url decoding helper
 
@@ -75,7 +75,7 @@ You can run this inline via `node -e '...'` if you need to inspect a payload; ot
 ## Edge cases
 
 - **Marker with no enclosing JSX element** (shouldn't happen — the inspector won't write one — but if you find one): delete it and note as orphan.
-- **Multiple markers stacked on consecutive lines inside the same element**: they all refer to that enclosing element. Read their notes in source order to understand the combined intent, then apply and delete them bottom-up per step 4.
+- **Multiple markers stacked on consecutive lines inside the same element**: they all refer to that enclosing element. Read their notes in source order to understand the combined intent, make one combined edit to that element, then delete the markers bottom-up per step 5. Where two notes conflict, follow the newer one (later `ts`) and report the conflict in your summary.
 - **Comment asks for something outside the target element's scope** (e.g. "add a new page"): do the closest-reasonable edit and mention the scope expansion in your summary.
 - **Can't resolve the comment** (e.g. truly ambiguous, or the file changed shape such that the target element doesn't exist): leave the marker in place and report it as skipped. Don't guess.
 
