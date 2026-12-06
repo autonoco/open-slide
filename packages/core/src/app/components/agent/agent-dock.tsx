@@ -19,7 +19,7 @@ export function AgentToggleButton() {
       variant={open ? 'default' : 'ghost'}
       onClick={toggle}
       aria-pressed={open}
-      aria-label={t.agent.openTitle}
+      aria-label={persona?.name ?? t.agent.openTitle}
       title={t.agent.openTitle}
       data-agent-ui
     >
