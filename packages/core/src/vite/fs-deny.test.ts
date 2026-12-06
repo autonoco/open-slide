@@ -22,13 +22,16 @@ describe('FS_DENY', () => {
     expect(FS_DENY).toEqual(expect.arrayContaining(resolved.server.fs.deny));
   });
 
-  it('keeps agent transcripts from being served, raw or as a module', async () => {
+  it('keeps agent transcripts and their temp files from being served, raw or as a module', async () => {
     const project = tempDir('open-slide-project-');
     const root = tempDir('open-slide-root-');
     const dir = path.join(project, 'node_modules', '.open-slide');
     mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, 'agent-sessions.hosted.json');
-    writeFileSync(file, JSON.stringify({ version: 1, sessions: [{ id: 'private' }] }));
+    const body = JSON.stringify({ version: 1, sessions: [{ id: 'private' }] });
+    const files = ['agent-sessions.hosted.json', 'agent-sessions.hosted.json.tmp'].map((name) =>
+      path.join(dir, name),
+    );
+    for (const file of files) writeFileSync(file, body);
 
     const server = await createServer({
       root,
@@ -39,10 +42,12 @@ describe('FS_DENY', () => {
     await server.listen();
     try {
       const base = server.resolvedUrls?.local[0] ?? '';
-      for (const query of ['', '?raw', '?import']) {
-        const res = await fetch(new URL(`/@fs${file}${query}`, base));
-        expect(res.status).toBe(403);
-        expect(await res.text()).not.toContain('private');
+      for (const file of files) {
+        for (const query of ['', '?raw', '?import']) {
+          const res = await fetch(new URL(`/@fs${file}${query}`, base));
+          expect(res.status).toBe(403);
+          expect(await res.text()).not.toContain('private');
+        }
       }
     } finally {
       await server.close();
