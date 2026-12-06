@@ -75,7 +75,7 @@ You can run this inline via `node -e '...'` if you need to inspect a payload; ot
 ## Edge cases
 
 - **Marker with no enclosing JSX element** (shouldn't happen — the inspector won't write one — but if you find one): delete it and note as orphan.
-- **Multiple markers stacked on consecutive lines inside the same element**: a marker with a `rect` keeps its own region (step 3) and is applied on its own. The others all refer to that enclosing element. Read their notes in source order to understand the combined intent, make one combined edit to that element, then delete the markers bottom-up per step 5. Where two notes conflict, follow the newer one (later `ts`) and report the conflict in your summary.
+- **Multiple markers stacked on consecutive lines inside the same element**: a marker with a `rect` targets only the children inside its region (step 3) and gets its own edit. The others target the whole enclosing element: read their notes in source order and make one combined edit. Notes conflict only when their targets overlap; then follow the later `ts` and report the conflict in your summary. Delete all the stacked markers bottom-up per step 5.
 - **Comment asks for something outside the target element's scope** (e.g. "add a new page"): do the closest-reasonable edit and mention the scope expansion in your summary.
 - **Can't resolve the comment** (e.g. truly ambiguous, or the file changed shape such that the target element doesn't exist): leave the marker in place and report it as skipped. Don't guess.
 
