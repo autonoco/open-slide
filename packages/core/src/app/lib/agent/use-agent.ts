@@ -15,6 +15,7 @@ import {
   type AgentStatus,
   type AgentStreamEvent,
   type AgentTurnContext,
+  type HostedAgentIdentity,
   isAgentEffort,
   isAgentPermissionMode,
   isAgentProviderId,
@@ -28,6 +29,7 @@ type AgentRequest = { text: string };
 type State = {
   status: AgentStatus | null;
   statusError: boolean;
+  identity: HostedAgentIdentity | null;
   sessions: AgentSessionSummary[];
   sessionsLoaded: boolean;
   full: Record<string, AgentSession>;
@@ -106,6 +108,7 @@ const available = import.meta.env.DEV && typeof window !== 'undefined';
 let state: State = {
   status: null,
   statusError: false,
+  identity: null,
   sessions: [],
   sessionsLoaded: false,
   full: {},
@@ -308,8 +311,18 @@ export async function refreshStatus(): Promise<void> {
     const status = await request<AgentStatus>('/__agent/status');
     setState({ status, statusError: false });
     syncStream(status.enabled);
+    // Separate from the status, so a slow Gateway never holds back readiness.
+    if (status.enabled && status.providers.some((p) => p.id === 'openclaw')) void loadIdentity();
   } catch {
     setState({ statusError: true });
+  }
+}
+
+async function loadIdentity(): Promise<void> {
+  try {
+    setState({ identity: await request<HostedAgentIdentity>('/__agent/identity') });
+  } catch {
+    // The server logs the failure; the panel keeps the agent's slug and asks on the next status.
   }
 }
 
@@ -581,6 +594,7 @@ export function useAgentStatus() {
     connected: provider !== null,
     provider,
     providerName: provider?.name ?? null,
+    identity: s.identity,
     model: choice?.model ?? null,
     effort: choice?.effort ?? null,
     modelChoices: s.modelChoices,

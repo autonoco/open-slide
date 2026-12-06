@@ -169,6 +169,34 @@ test.describe('agent panel', () => {
     expect(requested).toEqual(['claude']);
   });
 
+  test("a hosted workspace's agent shows its own name and avatar", async ({ page }) => {
+    const avatar =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR42mOwbvpGU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAEoszFtSHu65AAAAAElFTkSuQmCC';
+    await page.route('**/__agent/status', async (route) => {
+      const res = await route.fetch();
+      const body = (await res.json()) as { providers: ProviderStatus[] };
+      const [base] = body.providers;
+      await route.fulfill({
+        json: {
+          ...body,
+          providers: [
+            { ...base, id: 'openclaw', name: 'sarah-greene', cliFound: true, ready: true },
+          ],
+        },
+      });
+    });
+    await page.route('**/__agent/identity', (route) =>
+      route.fulfill({ json: { name: 'Sarah Greene', avatarUrl: avatar } }),
+    );
+    await openSlide(page, 'alpha');
+    await page.keyboard.press('a');
+    const dock = page.locator('[data-agent-dock]');
+    await expect(dock.getByRole('heading', { name: 'Sarah Greene' })).toBeVisible();
+    await expect(dock.locator(`img[src="${avatar}"]`)).toBeVisible();
+    await expect(dock.locator('.eyebrow', { hasText: 'Sarah Greene' })).toBeVisible();
+    await expect(dock.locator('textarea[aria-placeholder*="Ask Sarah Greene"]')).toBeVisible();
+  });
+
   test('transcript messages can be copied, and sent ones edited', async ({ page, context }) => {
     await context.grantPermissions(['clipboard-read', 'clipboard-write']);
     await mockStatus(page, (p) =>

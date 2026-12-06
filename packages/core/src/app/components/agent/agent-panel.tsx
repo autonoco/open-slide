@@ -12,6 +12,7 @@ import {
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
+import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
 import {
   autoConnect,
@@ -52,7 +53,8 @@ export function AgentPanel({
   onClose: () => void;
 }) {
   const t = useLocale();
-  const { status, loading, connected, provider, model, effort, modelChoices } = useAgentStatus();
+  const { status, loading, connected, provider, model, effort, modelChoices, identity } =
+    useAgentStatus();
   const { sessions, loaded: sessionsLoaded, activeId } = useAgentSessions();
   const session = useAgentSession(activeId);
   const { request, permissionMode, newDeck, handoffs } = useAgentState();
@@ -162,6 +164,8 @@ export function AgentPanel({
   );
 
   const providerName = provider?.name ?? '';
+  // A hosted workspace's agent is a person with a name and face, not "Agent".
+  const agentName = provider?.id === 'openclaw' ? (identity?.name ?? (providerName || null)) : null;
   const onEdit = useCallback(
     async (itemId: string, text: string) => {
       if (!session) return;
@@ -228,6 +232,8 @@ export function AgentPanel({
               <ChevronLeft className="size-3.5" />
               {t.agent.sessions}
             </Button>
+          ) : !session?.title && agentName ? (
+            <AgentTitle name={agentName} avatarUrl={identity?.avatarUrl} />
           ) : (
             <h2 className="truncate px-2 text-[12.5px] font-medium">
               {session?.title || t.agent.title}
@@ -307,9 +313,10 @@ export function AgentPanel({
           {session && session.items.length > 0 ? (
             <Transcript session={session} onRespond={onRespond} onEdit={onEdit} />
           ) : isNewDeck ? (
-            <NewDeckState providerName={providerName} />
+            <NewDeckState providerName={agentName ?? providerName} />
           ) : (
             <EmptyState
+              agentName={agentName}
               pendingComments={pendingComments}
               hasSlide={Boolean(context.slideId)}
               onCreate={createDeck}
@@ -333,7 +340,7 @@ export function AgentPanel({
             placeholder={
               isNewDeck
                 ? t.agent.newDeckPlaceholder
-                : format(t.agent.composerPlaceholder, { provider: providerName })
+                : format(t.agent.composerPlaceholder, { provider: agentName ?? providerName })
             }
             context={chips}
             controls={
@@ -374,7 +381,26 @@ function NewDeckState({ providerName }: { providerName: string }) {
   );
 }
 
+function AgentTitle({ name, avatarUrl }: { name: string; avatarUrl?: string }) {
+  const initials = name
+    .split(/\s+/)
+    .map((part) => part[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
+  return (
+    <div className="flex min-w-0 items-center gap-2 px-2">
+      <Avatar size="sm">
+        {avatarUrl && <AvatarImage src={avatarUrl} alt="" />}
+        <AvatarFallback>{initials}</AvatarFallback>
+      </Avatar>
+      <h2 className="truncate text-[12.5px] font-medium">{name}</h2>
+    </div>
+  );
+}
+
 function EmptyState({
+  agentName,
   pendingComments,
   hasSlide,
   onCreate,
@@ -382,6 +408,7 @@ function EmptyState({
   onTheme,
   onEdit,
 }: {
+  agentName: string | null;
   pendingComments: number;
   hasSlide: boolean;
   onCreate: () => void;
@@ -392,7 +419,7 @@ function EmptyState({
   const t = useLocale();
   return (
     <div className="flex min-h-0 flex-1 flex-col justify-end overflow-y-auto px-4 py-5">
-      <span className="eyebrow">{t.agent.title}</span>
+      <span className="eyebrow">{agentName ?? t.agent.title}</span>
       <h2 className="mt-1.5 font-heading text-[15px] font-semibold tracking-tight">
         {t.agent.emptyTitle}
       </h2>

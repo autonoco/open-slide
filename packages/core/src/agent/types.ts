@@ -41,6 +41,9 @@ export type AgentProviderStatus = {
   models: AgentModelOption[];
 };
 
+// A hosted workspace's agent as it presents itself. The avatar is an https URL or an image data URL.
+export type HostedAgentIdentity = { name: string; avatarUrl?: string };
+
 export type AgentStatus = {
   enabled: boolean;
   packageManager: string;

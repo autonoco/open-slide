@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { ViteDevServer } from 'vite';
 import { extractDeckSlug, stripDeckSlug } from '../../agent/prompt.ts';
 import { createProviders } from '../../agent/providers/index.ts';
+import { type AgentIdentity, fetchAgentIdentity } from '../../agent/providers/openclaw.ts';
 import {
   type AgentRunner,
   createAgentRunner,
@@ -182,6 +183,9 @@ class ClosingError extends Error {}
 
 // Returns what must finish before the server is gone, since a debounced
 // session save nobody waits for is cut off when the process exits.
+const IDENTITY_TTL_MS = 10 * 60_000;
+const IDENTITY_TIMEOUT_MS = 10_000;
+
 export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () => Promise<void> {
   const hosted = isHostedWorkspace();
   const providers = createProviders(hosted);
@@ -234,6 +238,20 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
 
   const installsInFlight = new Map<string, Promise<void>>();
 
+  // The agent's name and avatar change rarely, and each lookup opens a Gateway connection. A failed
+  // lookup is not kept, so the next request asks again.
+  const identities = new Map<string, { at: number; value: Promise<AgentIdentity> }>();
+  const identityOf = (slug: string, access: HostedAgentAccess): Promise<AgentIdentity> => {
+    const cached = identities.get(slug);
+    if (cached && Date.now() - cached.at < IDENTITY_TTL_MS) return cached.value;
+    const value = fetchAgentIdentity(access, AbortSignal.timeout(IDENTITY_TIMEOUT_MS));
+    identities.set(slug, { at: Date.now(), value });
+    value.catch(() => {
+      if (identities.get(slug)?.value === value) identities.delete(slug);
+    });
+    return value;
+  };
+
   server.middlewares.use('/__agent', async (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://local');
     const method = req.method ?? 'GET';
@@ -254,7 +272,8 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
         if (!enabled) return json(res, 200, { enabled: false, packageManager: '', providers: [] });
         const pm = await detectPackageManager(ctx.userCwd);
         const status = await agentStatus(ctx.userCwd, providers, pm);
-        // The panel names the person's own agent, not the runtime behind it.
+        // The panel names the person's own agent by its slug until /identity answers, so readiness
+        // never waits on the Gateway.
         const slug = access ? hostedAgentSlug(access) : null;
         if (slug) {
           for (const p of status.providers) if (p.id === 'openclaw') p.name = slug;
@@ -263,6 +282,24 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
       }
 
       if (!enabled) return json(res, 404, { error: 'agent panel disabled' });
+
+      // The person's own agent as it presents itself. The avatar is inline, so the picture always
+      // matches the name it came with.
+      if (method === 'GET' && url.pathname === '/identity') {
+        res.setHeader('cache-control', 'no-store');
+        const slug = access ? hostedAgentSlug(access) : null;
+        if (!slug || !access) return json(res, 404, { error: 'no hosted agent' });
+        try {
+          const identity = await identityOf(slug, access);
+          return json(res, 200, {
+            name: identity.name ?? slug,
+            ...(identity.avatar ? { avatarUrl: identity.avatar } : {}),
+          });
+        } catch (err) {
+          console.error('[open-slide] OpenClaw agent.identity.get failed:', err);
+          return json(res, 502, { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
       if (method !== 'GET') assertOpen();
 
       if (method === 'POST' && url.pathname === '/install') {
