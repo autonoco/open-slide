@@ -90,16 +90,14 @@ function setup() {
       status: 0,
       body: {} as Record<string, unknown>,
       headers: {} as Record<string, string>,
-      bytes: Buffer.alloc(0) as Buffer,
     };
     const res = {
       setHeader: (name: string, value: string) => {
         response.headers[name] = value;
       },
-      end: (raw: string | Buffer) => {
+      end: (raw: string) => {
         response.status = res.statusCode;
-        if (typeof raw === 'string') response.body = JSON.parse(raw);
-        else response.bytes = raw;
+        response.body = JSON.parse(raw);
       },
       statusCode: 200,
     };
@@ -254,48 +252,52 @@ describe('agent routes in a hosted workspace', () => {
     ]);
   });
 
-  it("names the member's agent as it presents itself and serves its avatar", async () => {
+  it("names the member's agent as it presents itself, with its avatar inline", async () => {
     vi.stubEnv('VITE_BUTTONS_HOSTED', 'true');
     fixture.identity.mockResolvedValueOnce({
       name: 'Sarah Greene',
       avatar: 'data:image/png;base64,iVBORw0K',
     });
     const { get } = setup();
-    const status = await get('/status', member('user_a'));
-    const [provider] = status.body.providers as { name: string; avatarUrl: string }[];
-    expect(provider?.name).toBe('Sarah Greene');
-    expect(provider?.avatarUrl).toMatch(/^\/__agent\/avatar\?v=[0-9a-f]{16}$/);
-    expect(fixture.identity).toHaveBeenCalledTimes(1);
+    const identity = await get('/identity', member('user_a'));
+    expect(identity.status).toBe(200);
+    expect(identity.headers['cache-control']).toBe('no-store');
+    expect(identity.body).toEqual({
+      name: 'Sarah Greene',
+      avatarUrl: 'data:image/png;base64,iVBORw0K',
+    });
     expect((fixture.identity.mock.calls[0] as unknown[])[0]).toMatchObject({
       member: 'user_a',
       grant: 'grant-user_a',
     });
 
-    // One lookup serves the status and the avatar until it ages out.
-    const avatar = await get('/avatar', member('user_a'));
-    expect(avatar.status).toBe(200);
-    expect(avatar.headers['content-type']).toBe('image/png');
-    expect(avatar.bytes).toEqual(Buffer.from('iVBORw0K', 'base64'));
+    // One lookup serves every request until it ages out.
+    expect((await get('/identity', member('user_a'))).body).toMatchObject({ name: 'Sarah Greene' });
     expect(fixture.identity).toHaveBeenCalledTimes(1);
-    expect((await get('/avatar')).status).toBe(404);
+    expect((await get('/identity')).status).toBe(404);
   });
 
-  it('falls back to the agent slug and asks again when the lookup fails', async () => {
+  it('answers the status without waiting for the identity lookup', async () => {
+    vi.stubEnv('VITE_BUTTONS_HOSTED', 'true');
+    fixture.identity.mockReturnValueOnce(new Promise(() => {}));
+    const { get } = setup();
+    void get('/identity', member('user_a'));
+    expect((await get('/status', member('user_a'))).body.providers).toMatchObject([
+      { id: 'openclaw', name: 'sarah-greene' },
+    ]);
+  });
+
+  it('reports a failed lookup and asks again next time', async () => {
     vi.stubEnv('VITE_BUTTONS_HOSTED', 'true');
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     fixture.identity.mockRejectedValueOnce(new Error('method not allowed'));
     const { get } = setup();
-    expect((await get('/status', member('user_a'))).body.providers).toMatchObject([
-      { id: 'openclaw', name: 'sarah-greene' },
-    ]);
+    const failed = await get('/identity', member('user_a'));
+    expect(failed.status).toBe(502);
+    expect(failed.body).toEqual({ error: 'method not allowed' });
     expect(error).toHaveBeenCalled();
-    fixture.identity.mockResolvedValueOnce({ name: 'Sarah Greene', avatar: null });
-    const [provider] = (await get('/status', member('user_a'))).body.providers as Record<
-      string,
-      unknown
-    >[];
-    expect(provider).toMatchObject({ name: 'Sarah Greene' });
-    expect(provider).not.toHaveProperty('avatarUrl');
+    fixture.identity.mockResolvedValueOnce({ name: null, avatar: null });
+    expect((await get('/identity', member('user_a'))).body).toEqual({ name: 'sarah-greene' });
   });
 
   it('offers only the workspace agent', async () => {

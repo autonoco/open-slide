@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { ViteDevServer } from 'vite';
@@ -186,14 +185,6 @@ class ClosingError extends Error {}
 // session save nobody waits for is cut off when the process exits.
 const IDENTITY_TTL_MS = 10 * 60_000;
 const IDENTITY_TIMEOUT_MS = 10_000;
-const AVATAR_DATA_URL_RE = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$/;
-
-// An https avatar is linked as it is; a workspace file comes as a data URL and is served from this
-// server, so the status stays small. The version changes when the picture does.
-function avatarUrl(avatar: string): string {
-  if (avatar.startsWith('https://')) return avatar;
-  return `/__agent/avatar?v=${createHash('sha256').update(avatar).digest('hex').slice(0, 16)}`;
-}
 
 export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () => Promise<void> {
   const hosted = isHostedWorkspace();
@@ -248,7 +239,7 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
   const installsInFlight = new Map<string, Promise<void>>();
 
   // The agent's name and avatar change rarely, and each lookup opens a Gateway connection. A failed
-  // lookup is not kept, so the next status asks again.
+  // lookup is not kept, so the next request asks again.
   const identities = new Map<string, { at: number; value: Promise<AgentIdentity> }>();
   const identityOf = (slug: string, access: HostedAgentAccess): Promise<AgentIdentity> => {
     const cached = identities.get(slug);
@@ -281,34 +272,33 @@ export function registerAgentRoutes(server: ViteDevServer, ctx: ApiContext): () 
         if (!enabled) return json(res, 200, { enabled: false, packageManager: '', providers: [] });
         const pm = await detectPackageManager(ctx.userCwd);
         const status = await agentStatus(ctx.userCwd, providers, pm);
-        // The panel names the person's own agent as it presents itself, not the runtime behind it.
+        // The panel names the person's own agent by its slug until /identity answers, so readiness
+        // never waits on the Gateway.
         const slug = access ? hostedAgentSlug(access) : null;
-        if (slug && access) {
-          const identity = await identityOf(slug, access).catch((err: unknown) => {
-            console.error('[open-slide] OpenClaw agent.identity.get failed:', err);
-            return null;
-          });
-          for (const p of status.providers) {
-            if (p.id !== 'openclaw') continue;
-            p.name = identity?.name ?? slug;
-            if (identity?.avatar) p.avatarUrl = avatarUrl(identity.avatar);
-          }
+        if (slug) {
+          for (const p of status.providers) if (p.id === 'openclaw') p.name = slug;
         }
         return json(res, 200, status);
       }
 
       if (!enabled) return json(res, 404, { error: 'agent panel disabled' });
 
-      if (method === 'GET' && url.pathname === '/avatar') {
+      // The person's own agent as it presents itself. The avatar is inline, so the picture always
+      // matches the name it came with.
+      if (method === 'GET' && url.pathname === '/identity') {
+        res.setHeader('cache-control', 'no-store');
         const slug = access ? hostedAgentSlug(access) : null;
-        const identity = slug && access ? await identityOf(slug, access) : null;
-        const image = identity?.avatar ? AVATAR_DATA_URL_RE.exec(identity.avatar) : null;
-        if (!image) return json(res, 404, { error: 'no avatar' });
-        res.statusCode = 200;
-        res.setHeader('content-type', image[1] as string);
-        res.setHeader('cache-control', 'private, max-age=600');
-        res.end(Buffer.from(image[2] as string, 'base64'));
-        return;
+        if (!slug || !access) return json(res, 404, { error: 'no hosted agent' });
+        try {
+          const identity = await identityOf(slug, access);
+          return json(res, 200, {
+            name: identity.name ?? slug,
+            ...(identity.avatar ? { avatarUrl: identity.avatar } : {}),
+          });
+        } catch (err) {
+          console.error('[open-slide] OpenClaw agent.identity.get failed:', err);
+          return json(res, 502, { error: err instanceof Error ? err.message : String(err) });
+        }
       }
       if (method !== 'GET') assertOpen();
 

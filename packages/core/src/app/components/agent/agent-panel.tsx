@@ -53,7 +53,8 @@ export function AgentPanel({
   onClose: () => void;
 }) {
   const t = useLocale();
-  const { status, loading, connected, provider, model, effort, modelChoices } = useAgentStatus();
+  const { status, loading, connected, provider, model, effort, modelChoices, identity } =
+    useAgentStatus();
   const { sessions, loaded: sessionsLoaded, activeId } = useAgentSessions();
   const session = useAgentSession(activeId);
   const { request, permissionMode, newDeck, handoffs } = useAgentState();
@@ -164,7 +165,7 @@ export function AgentPanel({
 
   const providerName = provider?.name ?? '';
   // A hosted workspace's agent is a person with a name and face, not "Agent".
-  const agentName = provider?.id === 'openclaw' && providerName ? providerName : null;
+  const agentName = provider?.id === 'openclaw' ? (identity?.name ?? (providerName || null)) : null;
   const onEdit = useCallback(
     async (itemId: string, text: string) => {
       if (!session) return;
@@ -232,7 +233,7 @@ export function AgentPanel({
               {t.agent.sessions}
             </Button>
           ) : !session?.title && agentName ? (
-            <AgentTitle name={agentName} avatarUrl={provider?.avatarUrl} />
+            <AgentTitle name={agentName} avatarUrl={identity?.avatarUrl} />
           ) : (
             <h2 className="truncate px-2 text-[12.5px] font-medium">
               {session?.title || t.agent.title}
