@@ -11,7 +11,20 @@ import type { AgentSession } from '../../agent/types.ts';
 import { registerAgentRoutes } from './agent.ts';
 import { makeContext } from './context.ts';
 
-const fixture = vi.hoisted(() => ({ run: (async () => {}) as AgentProvider['run'] }));
+const fixture = vi.hoisted(() => ({
+  run: (async () => {}) as AgentProvider['run'],
+  identity: vi.fn(
+    async (): Promise<{ name: string | null; avatar: string | null }> => ({
+      name: null,
+      avatar: null,
+    }),
+  ),
+}));
+
+vi.mock('../../agent/providers/openclaw.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../agent/providers/openclaw.ts')>()),
+  fetchAgentIdentity: fixture.identity,
+}));
 
 vi.mock('../../agent/providers/index.ts', () => {
   const provider: AgentProvider = {
@@ -73,12 +86,20 @@ function setup() {
       headers: { 'content-type': 'application/json', ...from.headers },
       socket: { remoteAddress: from.remoteAddress ?? '127.0.0.1' },
     });
-    const response = { status: 0, body: {} as Record<string, unknown> };
+    const response = {
+      status: 0,
+      body: {} as Record<string, unknown>,
+      headers: {} as Record<string, string>,
+      bytes: Buffer.alloc(0) as Buffer,
+    };
     const res = {
-      setHeader: () => {},
-      end: (raw: string) => {
+      setHeader: (name: string, value: string) => {
+        response.headers[name] = value;
+      },
+      end: (raw: string | Buffer) => {
         response.status = res.statusCode;
-        response.body = JSON.parse(raw);
+        if (typeof raw === 'string') response.body = JSON.parse(raw);
+        else response.bytes = raw;
       },
       statusCode: 200,
     };
@@ -231,6 +252,50 @@ describe('agent routes in a hosted workspace', () => {
     expect(status.body.providers).toMatchObject([
       { id: 'openclaw', name: 'sarah-greene', ready: true },
     ]);
+  });
+
+  it("names the member's agent as it presents itself and serves its avatar", async () => {
+    vi.stubEnv('VITE_BUTTONS_HOSTED', 'true');
+    fixture.identity.mockResolvedValueOnce({
+      name: 'Sarah Greene',
+      avatar: 'data:image/png;base64,iVBORw0K',
+    });
+    const { get } = setup();
+    const status = await get('/status', member('user_a'));
+    const [provider] = status.body.providers as { name: string; avatarUrl: string }[];
+    expect(provider?.name).toBe('Sarah Greene');
+    expect(provider?.avatarUrl).toMatch(/^\/__agent\/avatar\?v=[0-9a-f]{16}$/);
+    expect(fixture.identity).toHaveBeenCalledTimes(1);
+    expect((fixture.identity.mock.calls[0] as unknown[])[0]).toMatchObject({
+      member: 'user_a',
+      grant: 'grant-user_a',
+    });
+
+    // One lookup serves the status and the avatar until it ages out.
+    const avatar = await get('/avatar', member('user_a'));
+    expect(avatar.status).toBe(200);
+    expect(avatar.headers['content-type']).toBe('image/png');
+    expect(avatar.bytes).toEqual(Buffer.from('iVBORw0K', 'base64'));
+    expect(fixture.identity).toHaveBeenCalledTimes(1);
+    expect((await get('/avatar')).status).toBe(404);
+  });
+
+  it('falls back to the agent slug and asks again when the lookup fails', async () => {
+    vi.stubEnv('VITE_BUTTONS_HOSTED', 'true');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    fixture.identity.mockRejectedValueOnce(new Error('method not allowed'));
+    const { get } = setup();
+    expect((await get('/status', member('user_a'))).body.providers).toMatchObject([
+      { id: 'openclaw', name: 'sarah-greene' },
+    ]);
+    expect(error).toHaveBeenCalled();
+    fixture.identity.mockResolvedValueOnce({ name: 'Sarah Greene', avatar: null });
+    const [provider] = (await get('/status', member('user_a'))).body.providers as Record<
+      string,
+      unknown
+    >[];
+    expect(provider).toMatchObject({ name: 'Sarah Greene' });
+    expect(provider).not.toHaveProperty('avatarUrl');
   });
 
   it('offers only the workspace agent', async () => {

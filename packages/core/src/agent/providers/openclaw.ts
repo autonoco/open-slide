@@ -72,6 +72,67 @@ async function openTicket(
   return body.socket_url;
 }
 
+export type AgentIdentity = { name: string | null; avatar: string | null };
+
+// OpenClaw's `agent.identity.get` answers a non-Control-UI client with the assistant's name and its
+// avatar as an https URL or, for a file in its workspace, a data URL. Anything else is not shown.
+export function agentIdentityFrom(result: unknown): AgentIdentity {
+  if (!isRecord(result)) return { name: null, avatar: null };
+  const name = typeof result.name === 'string' && result.name.trim() ? result.name.trim() : null;
+  const avatar =
+    typeof result.avatar === 'string' &&
+    (/^data:image\/(png|jpeg|gif|webp);base64,/.test(result.avatar) ||
+      result.avatar.startsWith('https://'))
+      ? result.avatar
+      : null;
+  return { name, avatar };
+}
+
+// The person's own agent, as it presents itself: one Gateway request on a fresh ticket, through the
+// box's chat bridge, which pins it to the ticket's session and so to that session's agent.
+export async function fetchAgentIdentity(
+  access: HostedAgentAccess,
+  signal: AbortSignal,
+): Promise<AgentIdentity> {
+  const sessionKey = openclawSessionKey(access.member);
+  const socketUrl = await openTicket(access, sessionKey, signal);
+  const mod = (await import(GATEWAY_CLIENT_PACKAGE)) as GatewayClientModule;
+  return new Promise<AgentIdentity>((resolve, reject) => {
+    let settled = false;
+    let client: GatewayClientInstance | null = null;
+    const settle = (error: Error | null, identity?: AgentIdentity) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      // A ticket is single-use: the client must not reconnect with it.
+      client?.stop();
+      if (error) reject(error);
+      else resolve(identity as AgentIdentity);
+    };
+    const onAbort = () => settle(new Error('The agent identity request was cancelled.'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    client = new mod.GatewayClient({
+      url: socketUrl,
+      clientName: 'gateway-client',
+      clientDisplayName: 'open-slide',
+      mode: 'backend',
+      role: 'operator',
+      deviceIdentity: null,
+      onHelloOk: () => {
+        client
+          ?.request('agent.identity.get', { sessionKey })
+          .then((result) => settle(null, agentIdentityFrom(result)))
+          .catch((err: unknown) => settle(err instanceof Error ? err : new Error(String(err))));
+      },
+      onConnectError: (err) => settle(err),
+      onClose: (code, reason) =>
+        settle(new Error(`The agent chat closed (${code}${reason ? `: ${reason}` : ''}).`)),
+    });
+    if (signal.aborted) return settle(new Error('The agent identity request was cancelled.'));
+    client.start();
+  });
+}
+
 // Reduces one turn's Gateway events into panel events. `chat` frames go through the published
 // run reducer; `session.tool` frames become tool rows when the box sends them.
 export function createTurnReducer(mod: GatewayClientModule, opts: ProviderRunOptions) {

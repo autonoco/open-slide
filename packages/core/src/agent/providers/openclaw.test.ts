@@ -29,8 +29,10 @@ vi.mock('@openclaw/gateway-client', async (importOriginal) => {
 
 import type { ProviderEvent, ProviderRunOptions } from '../provider.ts';
 import {
+  agentIdentityFrom,
   createOpenClawProvider,
   createTurnReducer,
+  fetchAgentIdentity,
   messageText,
   openclawSessionKey,
 } from './openclaw.ts';
@@ -294,5 +296,78 @@ describe('messageText', () => {
     expect(messageText({ content: 'b' })).toBe('b');
     expect(messageText({ text: 'c' })).toBe('c');
     expect(messageText(null)).toBe('');
+  });
+});
+
+describe('agentIdentityFrom', () => {
+  it('keeps a name and an image avatar the panel can show', () => {
+    expect(
+      agentIdentityFrom({ name: ' Larry David ', avatar: 'data:image/png;base64,AAAA' }),
+    ).toEqual({ name: 'Larry David', avatar: 'data:image/png;base64,AAAA' });
+    expect(agentIdentityFrom({ name: 'A', avatar: 'https://cdn.example.com/a.png' })).toEqual({
+      name: 'A',
+      avatar: 'https://cdn.example.com/a.png',
+    });
+  });
+
+  it('drops anything else', () => {
+    expect(agentIdentityFrom({ name: '  ', avatar: 'data:image/svg+xml;base64,AAAA' })).toEqual({
+      name: null,
+      avatar: null,
+    });
+    expect(agentIdentityFrom({ avatar: 'http://cdn.example.com/a.png' }).avatar).toBeNull();
+    expect(agentIdentityFrom({ avatar: 'A' }).avatar).toBeNull();
+    expect(agentIdentityFrom(null)).toEqual({ name: null, avatar: null });
+  });
+});
+
+describe('fetchAgentIdentity', () => {
+  const access = {
+    member: 'user_a',
+    app: 'slides',
+    grant: 'grant',
+    chatUrl: 'https://api.example.com/v1/agents/larry/chat/app-ticket',
+  };
+
+  it("asks for the agent of the member's own fresh session", async () => {
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) =>
+      Response.json({ socket_url: 'wss://box.example.com/chat?t=ticket' }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    fakeGateway.answer = async () => ({ name: 'Larry David', avatar: 'data:image/png;base64,AA' });
+    await expect(fetchAgentIdentity(access, new AbortController().signal)).resolves.toEqual({
+      name: 'Larry David',
+      avatar: 'data:image/png;base64,AA',
+    });
+    const sessionKey = JSON.parse(fetch.mock.calls[0]?.[1]?.body as string).session_key;
+    expect(sessionKey).toMatch(/^desk-chat:user_a:[0-9a-f-]{36}$/);
+    expect(fakeGateway.requests).toEqual([
+      { method: 'agent.identity.get', params: { sessionKey } },
+    ]);
+  });
+
+  it("reports the Gateway's refusal", async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ socket_url: 'wss://box.example.com/chat?t=ticket' })),
+    );
+    fakeGateway.answer = async () => {
+      throw new Error('method not allowed');
+    };
+    await expect(fetchAgentIdentity(access, new AbortController().signal)).rejects.toThrow(
+      'method not allowed',
+    );
+  });
+
+  it('stops waiting when cancelled', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ socket_url: 'wss://box.example.com/chat?t=ticket' })),
+    );
+    const controller = new AbortController();
+    const pending = fetchAgentIdentity(access, controller.signal);
+    await vi.waitFor(() => expect(fakeGateway.requests).toHaveLength(1));
+    controller.abort();
+    await expect(pending).rejects.toThrow('cancelled');
   });
 });

@@ -39,6 +39,8 @@ export type AgentProviderStatus = {
   cliVersion: string | null;
   ready: boolean;
   models: AgentModelOption[];
+  // A hosted workspace's agent, as it presents itself: an https URL or this server's avatar route.
+  avatarUrl?: string;
 };
 
 export type AgentStatus = {
