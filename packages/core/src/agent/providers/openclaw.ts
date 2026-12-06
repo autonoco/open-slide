@@ -20,9 +20,10 @@ export function openclawSessionKey(member: string): string {
 export function hostedAppInstructions(app: string): string {
   return [
     `This conversation is the agent panel of the hosted app "${app}" (open-slide), opened by the person you work for.`,
-    'The project files are not on your machine. Read and write them through the hosted app with the autono-hosted-apps skill client:',
+    'The project files are not on your machine. Follow the autono-slides skill: it bundles the project skills named below under open-slide/ and says how to read and write files through the hosted app with the autono-hosted-apps client:',
     `read a file with \`--app ${app} --path '/__host/files?path=slides/<id>/index.tsx'\`, and save it back with the same path plus \`--method PUT --file <local file>\`.`,
-    'Every saved file reloads in their open editor. Paths below are relative to the project root.',
+    'Every saved file reloads in their open editor, so a small change to the page they are on is one read and one write, with no browser check, task list or memory note.',
+    'Paths below are relative to the project root.',
   ].join(' ');
 }
 

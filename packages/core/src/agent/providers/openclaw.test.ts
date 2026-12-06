@@ -33,6 +33,7 @@ import {
   createOpenClawProvider,
   createTurnReducer,
   fetchAgentIdentity,
+  hostedAppInstructions,
   messageText,
   openclawSessionKey,
 } from './openclaw.ts';
@@ -287,6 +288,15 @@ describe('createOpenClawProvider', () => {
       grant: 'grant',
       session_key: resume,
     });
+  });
+});
+
+describe('hostedAppInstructions', () => {
+  it('sends the agent to the skill that bundles the project skills, with a one-step edit', () => {
+    const text = hostedAppInstructions('slides');
+    expect(text).toContain('autono-slides skill');
+    expect(text).toContain("--app slides --path '/__host/files?path=slides/<id>/index.tsx'");
+    expect(text).toContain('one read and one write');
   });
 });
 
