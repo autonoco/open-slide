@@ -12,7 +12,6 @@ import {
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
 import {
   autoConnect,
@@ -25,6 +24,7 @@ import {
   sendMessage,
   setActiveSession,
   stopSession,
+  useAgentPersona,
   useAgentSession,
   useAgentSessions,
   useAgentState,
@@ -35,6 +35,7 @@ import { format, plural, useLocale } from '@/lib/use-locale';
 import { cn } from '@/lib/utils';
 import { applyCommentsPrompt } from '../../../agent/prompt';
 import type { AgentTurnContext, RespondPayload } from '../../../agent/types';
+import { AgentAvatar } from './agent-avatar';
 import { Composer, ContextChip } from './composer';
 import { ConnectView } from './connect-view';
 import { HistoryView } from './history-view';
@@ -53,8 +54,8 @@ export function AgentPanel({
   onClose: () => void;
 }) {
   const t = useLocale();
-  const { status, loading, connected, provider, model, effort, modelChoices, identity } =
-    useAgentStatus();
+  const { status, loading, connected, provider, model, effort, modelChoices } = useAgentStatus();
+  const persona = useAgentPersona();
   const { sessions, loaded: sessionsLoaded, activeId } = useAgentSessions();
   const session = useAgentSession(activeId);
   const { request, permissionMode, newDeck, handoffs } = useAgentState();
@@ -164,8 +165,7 @@ export function AgentPanel({
   );
 
   const providerName = provider?.name ?? '';
-  // A hosted workspace's agent is a person with a name and face, not "Agent".
-  const agentName = provider?.id === 'openclaw' ? (identity?.name ?? (providerName || null)) : null;
+  const agentName = persona?.name ?? null;
   const onEdit = useCallback(
     async (itemId: string, text: string) => {
       if (!session) return;
@@ -233,7 +233,7 @@ export function AgentPanel({
               {t.agent.sessions}
             </Button>
           ) : !session?.title && agentName ? (
-            <AgentTitle name={agentName} avatarUrl={identity?.avatarUrl} />
+            <AgentTitle name={agentName} avatarUrl={persona?.avatarUrl} />
           ) : (
             <h2 className="truncate px-2 text-[12.5px] font-medium">
               {session?.title || t.agent.title}
@@ -382,18 +382,9 @@ function NewDeckState({ providerName }: { providerName: string }) {
 }
 
 function AgentTitle({ name, avatarUrl }: { name: string; avatarUrl?: string }) {
-  const initials = name
-    .split(/\s+/)
-    .map((part) => part[0])
-    .join('')
-    .slice(0, 2)
-    .toUpperCase();
   return (
     <div className="flex min-w-0 items-center gap-2 px-2">
-      <Avatar size="sm">
-        {avatarUrl && <AvatarImage src={avatarUrl} alt="" />}
-        <AvatarFallback>{initials}</AvatarFallback>
-      </Avatar>
+      <AgentAvatar name={name} avatarUrl={avatarUrl} />
       <h2 className="truncate text-[12.5px] font-medium">{name}</h2>
     </div>
   );

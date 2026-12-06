@@ -189,6 +189,10 @@ test.describe('agent panel', () => {
       route.fulfill({ json: { name: 'Sarah Greene', avatarUrl: avatar } }),
     );
     await openSlide(page, 'alpha');
+    const toggle = page.getByRole('button', { name: 'Open the agent panel' });
+    await expect(toggle).toContainText('Sarah Greene');
+    await expect(toggle).not.toContainText('Agent');
+    await expect(toggle.locator(`img[src="${avatar}"]`)).toBeVisible();
     await page.keyboard.press('a');
     const dock = page.locator('[data-agent-dock]');
     await expect(dock.getByRole('heading', { name: 'Sarah Greene' })).toBeVisible();
