@@ -189,12 +189,65 @@ test.describe('agent panel', () => {
       route.fulfill({ json: { name: 'Sarah Greene', avatarUrl: avatar } }),
     );
     await openSlide(page, 'alpha');
+    const toggle = page.getByRole('button', { name: 'Sarah Greene', exact: true });
+    await expect(toggle).toContainText('Sarah Greene');
+    await expect(toggle).not.toContainText('Agent');
+    await expect(toggle.locator(`img[src="${avatar}"]`)).toBeVisible();
     await page.keyboard.press('a');
     const dock = page.locator('[data-agent-dock]');
     await expect(dock.getByRole('heading', { name: 'Sarah Greene' })).toBeVisible();
     await expect(dock.locator(`img[src="${avatar}"]`)).toBeVisible();
     await expect(dock.locator('.eyebrow', { hasText: 'Sarah Greene' })).toBeVisible();
     await expect(dock.locator('textarea[aria-placeholder*="Ask Sarah Greene"]')).toBeVisible();
+  });
+
+  test("a hosted agent's editing badge uses its first name and avatar", async ({ page }) => {
+    const avatar =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR42mOwbvpGU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAEoszFtSHu65AAAAAElFTkSuQmCC';
+    await page.route('**/__agent/status', async (route) => {
+      const res = await route.fetch();
+      const body = (await res.json()) as { providers: ProviderStatus[] };
+      const [base] = body.providers;
+      await route.fulfill({
+        json: {
+          ...body,
+          providers: [
+            { ...base, id: 'openclaw', name: 'sarah-greene', cliFound: true, ready: true },
+          ],
+        },
+      });
+    });
+    await page.route('**/__agent/identity', (route) =>
+      route.fulfill({ json: { name: 'Sarah Greene', avatarUrl: avatar } }),
+    );
+    const ts = new Date().toISOString();
+    const summary = {
+      id: 's-run',
+      provider: 'openclaw',
+      title: 'Change the title',
+      createdAt: ts,
+      updatedAt: ts,
+      status: 'running',
+      slideId: 'alpha',
+    };
+    await page.route('**/__agent/sessions', (route) =>
+      route.fulfill({ json: { sessions: [summary] } }),
+    );
+    await page.route('**/__agent/sessions/s-run', (route) =>
+      route.fulfill({
+        json: {
+          ...summary,
+          providerSessionId: null,
+          items: [{ kind: 'user', id: 'u-1', ts, text: 'Change the title' }],
+        },
+      }),
+    );
+
+    await openSlide(page, 'alpha');
+    const badge = page.getByRole('button', { name: /Sarah is editing/ });
+    await expect(badge).toBeVisible();
+    await expect(badge).not.toContainText('sarah-greene');
+    await expect(badge.locator(`img[src="${avatar}"]`)).toBeVisible();
   });
 
   test('transcript messages can be copied, and sent ones edited', async ({ page, context }) => {

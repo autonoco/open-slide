@@ -601,6 +601,17 @@ export function useAgentStatus() {
   };
 }
 
+/**
+ * A hosted workspace's agent is a person with a name and a face, not "Agent". Its name is the
+ * Gateway identity's, or the slug until that answers; other providers have no persona.
+ */
+export function useAgentPersona(): { name: string; avatarUrl?: string } | null {
+  const { provider, identity } = useAgentStatus();
+  if (provider?.id !== 'openclaw') return null;
+  const name = identity?.name ?? provider.name;
+  return name ? { name, avatarUrl: identity?.avatarUrl } : null;
+}
+
 export function useAgentSessions() {
   const s = useAgentState();
   useEffect(() => {
