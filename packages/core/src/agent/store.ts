@@ -146,7 +146,11 @@ export function createSessionStore(opts: { file: string | null }) {
     return sessions.get(id) ?? null;
   }
 
-  function create(provider: AgentProviderId, slideId: string | null): AgentSession {
+  function create(
+    provider: AgentProviderId,
+    slideId: string | null,
+    member: string | null = null,
+  ): AgentSession {
     const now = new Date().toISOString();
     const session: AgentSession = {
       id: newId('s'),
@@ -156,12 +160,14 @@ export function createSessionStore(opts: { file: string | null }) {
       updatedAt: now,
       status: 'idle',
       slideId,
+      ...(member === null ? {} : { member }),
       providerSessionId: null,
       items: [],
     };
     sessions.set(session.id, session);
     order.set(session.id, seq++);
-    const idle = list().filter((s) => s.status === 'idle');
+    // Each person's sessions are capped on their own, so one member never evicts another's.
+    const idle = list().filter((s) => s.status === 'idle' && (s.member ?? null) === member);
     for (const stale of idle.slice(MAX_SESSIONS)) {
       sessions.delete(stale.id);
       order.delete(stale.id);

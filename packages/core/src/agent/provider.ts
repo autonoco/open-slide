@@ -5,6 +5,7 @@ import type {
   AgentPermissionMode,
   AgentProviderId,
   AgentQuestion,
+  HostedAgentAccess,
 } from './types.ts';
 
 export type ProviderEvent =
@@ -40,6 +41,8 @@ export type ProviderRunOptions = {
   emit: (event: ProviderEvent) => void;
   askUser: (questions: AgentQuestion[]) => Promise<Record<string, string> | null>;
   requestPermission: (request: PermissionRequest) => Promise<boolean>;
+  // Set on a hosted workspace: the person this turn runs for.
+  hosted: HostedAgentAccess | null;
 };
 
 export interface AgentProvider {
@@ -49,6 +52,8 @@ export interface AgentProvider {
   cliCommand: string;
   askInstruction: string;
   canRewind: boolean;
+  // Shipped with open-slide, so there is nothing to install or find on PATH.
+  builtIn?: boolean;
   models(): Promise<AgentModelOption[]>;
   run(opts: ProviderRunOptions): Promise<void>;
 }
