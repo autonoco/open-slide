@@ -194,6 +194,7 @@ test.describe('agent panel', () => {
     await expect(dock.getByRole('heading', { name: 'Sarah Greene' })).toBeVisible();
     await expect(dock.locator(`img[src="${avatar}"]`)).toBeVisible();
     await expect(dock.locator('.eyebrow', { hasText: 'Sarah Greene' })).toBeVisible();
+    await expect(dock.locator('textarea[aria-placeholder*="Ask Sarah Greene"]')).toBeVisible();
   });
 
   test('transcript messages can be copied, and sent ones edited', async ({ page, context }) => {

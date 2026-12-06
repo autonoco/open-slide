@@ -313,7 +313,7 @@ export function AgentPanel({
           {session && session.items.length > 0 ? (
             <Transcript session={session} onRespond={onRespond} onEdit={onEdit} />
           ) : isNewDeck ? (
-            <NewDeckState providerName={providerName} />
+            <NewDeckState providerName={agentName ?? providerName} />
           ) : (
             <EmptyState
               agentName={agentName}
@@ -340,7 +340,7 @@ export function AgentPanel({
             placeholder={
               isNewDeck
                 ? t.agent.newDeckPlaceholder
-                : format(t.agent.composerPlaceholder, { provider: providerName })
+                : format(t.agent.composerPlaceholder, { provider: agentName ?? providerName })
             }
             context={chips}
             controls={
