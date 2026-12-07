@@ -71,6 +71,7 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
   const themesDir = config.themesDir ?? 'themes';
   const assetsDir = config.assetsDir ?? 'assets';
   const slidesAbs = path.resolve(userCwd, slidesDir);
+  const slidesPattern = fg.convertPathToPattern(slidesAbs);
   const themesAbs = path.resolve(userCwd, themesDir);
   const assetsAbs = path.resolve(userCwd, assetsDir);
 
@@ -126,12 +127,15 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
       // (`@/components/...`). Deps reached only that way were found once the browser asked
       // for them: Vite answered 504 Outdated Optimize Dep and reloaded the page. Slides are
       // entries too, since they load through a virtual module the scanner skips.
-      // Patterns are relative to root (APP_ROOT), so its own path needs no escaping.
+      // App patterns are relative to root (APP_ROOT), so its own path needs no escaping.
+      // Exclusions are per tree: a relative one does not reach the slides outside root.
       entries: [
         '**/*.{ts,tsx}',
         '!**/*.{test,spec}.{ts,tsx}',
         '!**/*.d.ts',
-        `${fg.convertPathToPattern(slidesAbs)}/**/*.{ts,tsx,js,jsx}`,
+        `${slidesPattern}/**/*.{ts,tsx,js,jsx}`,
+        `!${slidesPattern}/**/*.{test,spec}.{ts,tsx,js,jsx}`,
+        `!${slidesPattern}/**/*.d.ts`,
       ],
       include: [
         'react',
