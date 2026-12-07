@@ -7,6 +7,7 @@ import react from '@vitejs/plugin-react';
 import type { InlineConfig } from 'vite';
 import { CACHE_DIR_ENV, isManagedCore } from '../supervision.ts';
 import { apiPlugin } from './api-plugin.ts';
+import { contentDigestPlugin } from './content-digest-plugin.ts';
 import { currentPlugin } from './current-plugin.ts';
 import { designPlugin } from './design-plugin.ts';
 import { FS_DENY } from './fs-deny.ts';
@@ -79,6 +80,8 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
     configFile: false,
     envDir: userCwd,
     plugins: [
+      // First, so its middleware sees every response the other plugins send.
+      contentDigestPlugin(),
       publishedPreviewsPlugin(path.join(slidesAbs, '.documents')),
       locTagsPlugin({ userCwd, slidesDir }),
       react(),
