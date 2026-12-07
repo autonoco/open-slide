@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createServer, type ViteDevServer } from 'vite';
 import { afterEach, expect, it } from 'vitest';
 import { contentDigestPlugin } from './content-digest-plugin.ts';
+import { designPlugin } from './design-plugin.ts';
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -31,7 +32,7 @@ async function serve(): Promise<{ server: ViteDevServer; url: string }> {
     logLevel: 'silent',
     server: { port: 0, host: '127.0.0.1' },
     optimizeDeps: { noDiscovery: true, include: [] },
-    plugins: [contentDigestPlugin()],
+    plugins: [contentDigestPlugin(), designPlugin({ userCwd: root })],
   });
   await server.listen();
   cleanup.push(() => server.close());
@@ -71,4 +72,14 @@ it('leaves a streamed static file without a digest rather than a wrong one', asy
   expect(await response.text()).toBe('static');
   const digest = response.headers.get('content-digest');
   if (digest !== null) expect(digest).toBe(sha256(new TextEncoder().encode('static').buffer));
+});
+
+it('sends no digest with a HEAD answered by a middleware that writes a body anyway', async () => {
+  const { url } = await serve();
+  const get = await fetch(`${url}/__design`);
+  expect(get.status).toBe(400);
+  expect(get.headers.get('content-digest')).toBe(sha256(await get.arrayBuffer()));
+  const head = await fetch(`${url}/__design`, { method: 'HEAD' });
+  expect(head.status).toBe(400);
+  expect(head.headers.get('content-digest')).toBeNull();
 });
