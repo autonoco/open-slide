@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import fg from 'fast-glob';
 import type { InlineConfig } from 'vite';
 import { CACHE_DIR_ENV, isManagedCore } from '../supervision.ts';
 import { apiPlugin } from './api-plugin.ts';
@@ -120,7 +121,18 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
       dedupe: ['react', 'react-dom'],
     },
     optimizeDeps: {
-      entries: [path.join(APP_ROOT, 'main.tsx')],
+      // Every app file is an entry, not just main.tsx. Installed, core's app source sits in
+      // node_modules, and Vite's scanner never crawls a bare import that resolves there
+      // (`@/components/...`). Deps reached only that way were found once the browser asked
+      // for them: Vite answered 504 Outdated Optimize Dep and reloaded the page. Slides are
+      // entries too, since they load through a virtual module the scanner skips.
+      // Patterns are relative to root (APP_ROOT), so its own path needs no escaping.
+      entries: [
+        '**/*.{ts,tsx}',
+        '!**/*.{test,spec}.{ts,tsx}',
+        '!**/*.d.ts',
+        `${fg.convertPathToPattern(slidesAbs)}/**/*.{ts,tsx,js,jsx}`,
+      ],
       include: [
         'react',
         'react-dom',
