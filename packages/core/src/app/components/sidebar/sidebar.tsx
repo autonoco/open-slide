@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import logo from '@/assets/autono.svg';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { haptic } from '@/lib/desktop';
+import { canOpenAssets } from '@/lib/hosted-editor';
 import type { Folder, FolderIcon } from '@/lib/sdk';
 import { format, useLocale } from '@/lib/use-locale';
 import { cn } from '@/lib/utils';
@@ -175,10 +176,10 @@ export function Sidebar({
           onSelect={() => onSelect(THEMES_ID)}
           onDropSlide={() => {}}
         />
-        {import.meta.env.DEV && (
+        {canOpenAssets && (
           <FolderItem
             row={{ kind: 'assets' }}
-            count={assetsCount}
+            count={import.meta.env.DEV ? assetsCount : undefined}
             selected={selectedId === ASSETS_ID}
             onSelect={() => onSelect(ASSETS_ID)}
             onDropSlide={() => {}}

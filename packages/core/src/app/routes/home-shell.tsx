@@ -11,6 +11,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { GLOBAL_ASSET_SCOPE, useAssets } from '@/lib/assets';
 import { useFolders } from '@/lib/folders';
+import { canOpenAssets, openHostedAssets } from '@/lib/hosted-editor';
 import { rememberHomeLocation } from '@/lib/last-home-location';
 import { format, useLocale } from '@/lib/use-locale';
 import { cn, pad2 } from '@/lib/utils';
@@ -81,8 +82,9 @@ export function HomeShell() {
   const selectFolder = useCallback(
     (id: string) => {
       if (id === THEMES_ID) navigate('/themes', { replace: true });
-      else if (id === ASSETS_ID) navigate('/assets', { replace: true });
-      else if (id === ALL_SLIDES_ID) navigate('/', { replace: true });
+      else if (id === ASSETS_ID) {
+        if (!openHostedAssets()) navigate('/assets', { replace: true });
+      } else if (id === ALL_SLIDES_ID) navigate('/', { replace: true });
       else navigate(`/?f=${encodeURIComponent(id)}`, { replace: true });
     },
     [navigate],
@@ -220,14 +222,16 @@ export function HomeShell() {
                     <span className="flex-1 truncate">{t.home.themes}</span>
                     <span className="folio">{pad2(themeRegistry.length)}</span>
                   </DropdownMenuItem>
-                  {import.meta.env.DEV && (
+                  {canOpenAssets && (
                     <DropdownMenuItem
                       onClick={() => selectFolder(ASSETS_ID)}
                       className={cn(selectedId === ASSETS_ID && 'bg-muted text-foreground')}
                     >
                       <SystemViewIcon kind="assets" className="text-muted-foreground" />
                       <span className="flex-1 truncate">{t.home.assets}</span>
-                      <span className="folio">{pad2(globalAssets.length)}</span>
+                      {import.meta.env.DEV && (
+                        <span className="folio">{pad2(globalAssets.length)}</span>
+                      )}
                     </DropdownMenuItem>
                   )}
                 </DropdownMenuContent>

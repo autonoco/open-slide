@@ -2,6 +2,7 @@ import { Presentation } from 'lucide-react';
 import { useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { openDeckInHost } from '@/lib/desktop';
+import { canOpenAssets } from '@/lib/hosted-editor';
 import { useLocale } from '@/lib/use-locale';
 import { useSlideTitles } from '@/lib/use-slide-titles';
 import type { Folder } from '../../lib/sdk';
@@ -71,7 +72,7 @@ export function HomeCommandMenu({
         run: () => onSelectView(THEMES_ID),
       },
     ];
-    if (import.meta.env.DEV) {
+    if (canOpenAssets) {
       navigation.push({
         id: `view-${ASSETS_ID}`,
         label: t.home.assets,
