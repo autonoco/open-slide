@@ -1,7 +1,13 @@
 import path from 'node:path';
 import * as t from '@babel/types';
 import type { Plugin } from 'vite';
+import {
+  EDITOR_ACTION_REVISION_ATTR,
+  EDITOR_ACTION_SLIDE_ATTR,
+} from '../app/lib/editor-action-protocol.ts';
 import { tryParse, walkJsx } from '../editing/babel-walk.ts';
+import { SLIDE_ID_RE } from '../editing/slide-ops.ts';
+import { editorActionTarget, editorSourceRevision } from './editor-actions.ts';
 
 // Inject `data-slide-loc="<line>:<col>"` onto every host JSX element in
 // slide source files so the inspector can map a click straight to a
@@ -23,20 +29,25 @@ function alreadyTagged(opening: t.JSXOpeningElement): boolean {
   );
 }
 
-export function injectLocTags(code: string): string | null {
+export function injectLocTags(code: string, slideId?: string): string | null {
   const ast = tryParse(code);
   if (!ast) return null;
 
   const insertions: { offset: number; text: string }[] = [];
+  const revision = slideId && editorSourceRevision(code);
   walkJsx(ast, (node) => {
     if (!t.isJSXElement(node) || !node.loc) return;
     const opening = node.openingElement;
     const name = opening.name;
-    if (!isTaggableJsxName(name) || alreadyTagged(opening)) return;
-    insertions.push({
-      offset: name.end ?? 0,
-      text: ` data-slide-loc="${node.loc.start.line}:${node.loc.start.column}"`,
-    });
+    if (!isTaggableJsxName(name)) return;
+    let text = alreadyTagged(opening)
+      ? ''
+      : ` data-slide-loc="${node.loc.start.line}:${node.loc.start.column}"`;
+    if (revision) {
+      if (editorActionTarget(node)) text += ` ${EDITOR_ACTION_SLIDE_ATTR}="${slideId}"`;
+      text += ` ${EDITOR_ACTION_REVISION_ATTR}="${revision}"`;
+    }
+    if (text) insertions.push({ offset: name.end ?? 0, text });
   });
 
   if (insertions.length === 0) return null;
@@ -51,6 +62,7 @@ export function injectLocTags(code: string): string | null {
 export type LocTagsPluginOptions = {
   userCwd: string;
   slidesDir?: string;
+  editorActionBroadcasts?: boolean;
 };
 
 // Vite normally hands `id` to plugins with forward slashes, but other
@@ -77,7 +89,17 @@ export function locTagsPlugin(opts: LocTagsPluginOptions): Plugin {
     enforce: 'pre',
     transform(code, id) {
       if (!isSlideSourceFile(id, slidesRoot)) return null;
-      const next = injectLocTags(code);
+      const [slideId, entry, ...rest] = id
+        .split(/[?#]/)[0]
+        .replace(/\\/g, '/')
+        .slice(slidesRoot.length + 1)
+        .split('/');
+      const broadcast =
+        opts.editorActionBroadcasts &&
+        !rest.length &&
+        /^index\.[jt]sx?$/.test(entry) &&
+        SLIDE_ID_RE.test(slideId);
+      const next = injectLocTags(code, broadcast ? slideId : undefined);
       if (next === null) return null;
       return { code: next, map: null };
     },

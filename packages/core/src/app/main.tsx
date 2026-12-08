@@ -2,7 +2,10 @@ import { ThemeProvider } from 'next-themes';
 import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './app';
+import { installEditorActionReplay } from './lib/replay-editor-actions';
 import './styles.css';
+
+if (import.meta.hot) installEditorActionReplay(import.meta.hot);
 
 const GalleryCapture = lazy(() => import('./gallery-capture'));
 const galleryCapturePath = new URL(

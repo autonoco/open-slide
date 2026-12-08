@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { EditorActions } from '@/lib/editor-action-protocol';
+import { acknowledgeEditorActions, editorActionClientId } from '@/lib/replay-editor-actions';
 import { forgetWrite, onAbandon, trackWrite, useUnsavedSource } from '@/lib/unsaved';
 
 export type NoteSaveStatus =
@@ -116,10 +118,21 @@ async function sendNotes(target: Target, text: string): Promise<WriteResult> {
     const res = await fetch('/__notes', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ slideId: slot.slideId, index: slot.index, text, layout }),
+      body: JSON.stringify({
+        slideId: slot.slideId,
+        index: slot.index,
+        text,
+        layout,
+        editorClientId: editorActionClientId(),
+      }),
       signal: ctl.signal,
     });
-    const body = (await res.json().catch(() => ({}))) as { error?: string; layout?: unknown };
+    const body = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      layout?: unknown;
+      editorActions?: EditorActions;
+    };
+    if (res.ok) acknowledgeEditorActions(body.editorActions);
     if (inflight.get(key) !== entry) return { kind: 'skipped' };
     // Refused because the page list changed on disk outside a page change made
     // here; the text stays unsaved and its next save targets the list now on disk.

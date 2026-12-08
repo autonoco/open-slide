@@ -2,9 +2,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as t from '@babel/types';
 import type { Plugin, ViteDevServer } from 'vite';
+import type { EditorActionRelay, EditorActions } from '../app/lib/editor-action-protocol.ts';
 import { parseSource } from '../editing/babel-walk.ts';
 import { pageLayoutOfSource, resolveSlideEntry } from '../editing/slide-ops.ts';
 import { validateMutationRequest } from '../http/request-guard.ts';
+import { actionOrigin, broadcastEditorActions, editorSourceRevision } from './editor-actions.ts';
 import { withFileLock } from './file-lock.ts';
 import { hasRecentWrite, recordWrite } from './recent-writes.ts';
 import { json, readBody, readSlideSource } from './routes/context.ts';
@@ -14,6 +16,7 @@ type NotesBody = {
   index?: number;
   text?: string;
   layout?: string;
+  editorClientId?: string;
 };
 
 export type ApplyNotesEditResult =
@@ -146,7 +149,7 @@ export function applyNotesEdit(source: string, index: number, text: string): App
 }
 
 export type SaveNotesResult =
-  | { ok: true; changed: boolean }
+  | { ok: true; changed: boolean; editorActions?: EditorActions }
   | { ok: false; status: number; error: string; layout?: string };
 
 export function readPageLayout(file: string): Promise<string | null> {
@@ -161,6 +164,7 @@ export function saveNotes(
   index: number,
   text: string,
   layout?: string,
+  onWrite?: (before: string, after: string) => Promise<EditorActions>,
 ): Promise<SaveNotesResult> {
   return withFileLock(file, async () => {
     const source = await readSlideSource(file);
@@ -182,6 +186,8 @@ export function saveNotes(
     if (changed) {
       recordWrite(file);
       await fs.writeFile(file, result.source, 'utf8');
+      const editorActions = await onWrite?.(source, result.source);
+      if (editorActions?.editorClientId) return { ok: true, changed, editorActions };
     }
     return { ok: true, changed };
   });
@@ -190,10 +196,15 @@ export function saveNotes(
 export type NotesPluginOptions = {
   userCwd: string;
   slidesDir?: string;
+  editorActionSourceDir?: string;
+  editorActionRelay?: EditorActionRelay;
 };
 
 export function notesPlugin(opts: NotesPluginOptions): Plugin {
-  const slidesRoot = path.resolve(opts.userCwd, opts.slidesDir ?? 'slides');
+  const slidesRoot = path.resolve(
+    opts.userCwd,
+    opts.editorActionSourceDir ?? opts.slidesDir ?? 'slides',
+  );
 
   return {
     name: 'open-slide:notes',
@@ -235,11 +246,31 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
             return json(res, 400, { error: 'invalid layout' });
           }
 
-          const result = await saveNotes(file, body.index, body.text, body.layout);
+          const onWrite = opts.editorActionSourceDir
+            ? (before: string, after: string) =>
+                broadcastEditorActions(
+                  server,
+                  {
+                    slideId,
+                    editorClientId: opts.editorActionRelay
+                      ? actionOrigin(body.editorClientId)
+                      : undefined,
+                    baseRevision: editorSourceRevision(before),
+                    revision: editorSourceRevision(after),
+                    actions: [],
+                  },
+                  opts.editorActionRelay,
+                )
+            : undefined;
+          const result = await saveNotes(file, body.index, body.text, body.layout, onWrite);
           if (!result.ok) {
             return json(res, result.status, { error: result.error, layout: result.layout });
           }
-          return json(res, 200, { ok: true, changed: result.changed });
+          return json(res, 200, {
+            ok: true,
+            changed: result.changed,
+            editorActions: result.editorActions,
+          });
         } catch (err) {
           json(res, 500, { error: String((err as Error).message ?? err) });
         }

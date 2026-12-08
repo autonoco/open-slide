@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { Connect } from 'vite';
+import type { EditorActionRelay } from '../../app/lib/editor-action-protocol.ts';
 import { resolveSlideEntry } from '../../editing/slide-ops.ts';
 import { foldersManifestPath } from '../../files/folders.ts';
 
@@ -13,6 +14,9 @@ export type ApiContext = {
   manifestPath: string;
   coreVersion: string;
   agentEnabled: boolean;
+  editorActionBroadcasts: boolean;
+  editorActionSourceRoot?: string;
+  editorActionRelay?: EditorActionRelay;
 };
 
 export type ApiPluginOptions = {
@@ -21,6 +25,9 @@ export type ApiPluginOptions = {
   assetsDir?: string;
   coreVersion: string;
   agentEnabled: boolean;
+  editorActionBroadcasts?: boolean;
+  editorActionSourceDir?: string;
+  editorActionRelay?: EditorActionRelay;
 };
 
 export function makeContext(opts: ApiPluginOptions): ApiContext {
@@ -38,6 +45,10 @@ export function makeContext(opts: ApiPluginOptions): ApiContext {
     manifestPath,
     coreVersion: opts.coreVersion,
     agentEnabled: opts.agentEnabled,
+    editorActionBroadcasts: opts.editorActionBroadcasts ?? false,
+    editorActionSourceRoot:
+      opts.editorActionSourceDir && path.resolve(userCwd, opts.editorActionSourceDir),
+    editorActionRelay: opts.editorActionRelay,
   };
 }
 

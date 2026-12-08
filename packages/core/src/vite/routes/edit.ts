@@ -1,9 +1,19 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import type { ViteDevServer } from 'vite';
-import { applyEditBatch, type BatchEdit } from '../../editing/batch-edit.ts';
+import { applyEditBatch, type BatchEdit, type BatchEditResult } from '../../editing/batch-edit.ts';
 import { applyEdit, type EditOp } from '../../editing/edit-ops.ts';
 import { applyRevertAsset } from '../../editing/revert-asset.ts';
+import { resolveSlideEntry } from '../../editing/slide-ops.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
+import {
+  actionOrigin,
+  broadcastEditorActions,
+  coversEditorEdits,
+  describeEditorActions,
+  editorSourceRevision,
+  resolveEditorTargets,
+} from '../editor-actions.ts';
 import { withFileLock } from '../file-lock.ts';
 import {
   type ApiContext,
@@ -23,11 +33,16 @@ type EditBody = {
   line?: number;
   column?: number;
   ops?: EditOp[];
+  baseRevision?: string;
+  editorTarget?: string;
+  editorClientId?: string;
 };
 
 type EditBatchBody = {
   slideId?: string;
   edits?: BatchEdit[];
+  baseRevision?: string;
+  editorClientId?: string;
   // Plans the edits without writing, for reading an element's source back.
   dryRun?: boolean;
   // Writes nothing unless every edit applies, so a structural change never
@@ -55,6 +70,68 @@ function journalStructure(step: StructureStep): string {
 }
 
 export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void {
+  const sourceRoot = ctx.editorActionSourceRoot;
+  const sourceFile = (slideId: string) => resolveSlideEntry(sourceRoot ?? ctx.slidesRoot, slideId);
+
+  async function publish(slideId: string, source: string) {
+    if (!sourceRoot) return;
+    const entry = resolveSlideEntryPath(ctx, slideId);
+    if (!entry || (await readSlideSource(entry)) === source) return;
+    const temp = `${entry}.${randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(temp, source, 'utf8');
+      await fs.rename(temp, entry);
+    } finally {
+      await fs.rm(temp, { force: true });
+    }
+  }
+
+  if (sourceRoot)
+    server.middlewares.use(async (req, _res, next) => {
+      if (req.method !== 'GET' || !req.headers.accept?.includes('text/html')) return next();
+      const path = new URL(req.url ?? '/', 'http://local').pathname;
+      const slideId = /^\/s\/([A-Za-z0-9_-]+)\/?$/.exec(path)?.[1];
+      const file = slideId && sourceFile(slideId);
+      if (!file || !slideId) return next();
+      try {
+        await withFileLock(file, async () => {
+          const source = await readSlideSource(file);
+          if (source !== null) await publish(slideId, source);
+        });
+        next();
+      } catch (error) {
+        next(error);
+      }
+    });
+
+  async function saveEdit(
+    file: string,
+    slideId: string,
+    source: string,
+    updated: string,
+    edits: BatchEdit[],
+    results: BatchEditResult[],
+    editorClientId?: string,
+  ) {
+    const message = ctx.editorActionBroadcasts
+      ? describeEditorActions(slideId, source, updated, edits, results)
+      : null;
+    await fs.writeFile(file, updated, 'utf8');
+    if (message) {
+      if (ctx.editorActionRelay) message.editorClientId = actionOrigin(editorClientId);
+      const receipt = await broadcastEditorActions(server, message, ctx.editorActionRelay);
+      if (!coversEditorEdits(message, edits)) await publish(slideId, updated);
+      return receipt.editorClientId ? receipt : undefined;
+    }
+    await publish(slideId, updated);
+  }
+
+  function staleSource(source: string, revision?: string): boolean {
+    if (!ctx.editorActionBroadcasts) return false;
+    if (revision === undefined) return Boolean(sourceRoot);
+    return revision !== editorSourceRevision(source);
+  }
+
   server.middlewares.use('/__edit', async (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://local');
     const method = req.method ?? 'GET';
@@ -66,7 +143,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
       if (url.pathname === '/') {
         const body = (await readBody(req)) as EditBody;
         const slideId = body.slideId ?? '';
-        const file = resolveSlideEntryPath(ctx, slideId);
+        const file = sourceFile(slideId);
         if (!file) return json(res, 400, { error: 'invalid slideId' });
         if (!body.line || body.line < 1) return json(res, 400, { error: 'invalid line' });
         if (!Array.isArray(body.ops)) return json(res, 400, { error: 'missing ops' });
@@ -76,11 +153,37 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
 
-          const result = applyEdit(source, line, column, ops);
+          if (staleSource(source, body.baseRevision)) {
+            if (typeof body.baseRevision === 'string') await publish(slideId, source);
+            return json(res, 409, {
+              error: 'The slide changed. Wait for the updated slide before saving.',
+            });
+          }
+          const edits = resolveEditorTargets(source, [
+            { line, column, ops, editorTarget: body.editorTarget },
+          ]);
+          if (!edits) return json(res, 409, { error: 'The editor target changed.' });
+          const [edit] = edits;
+          const result = applyEdit(
+            source,
+            edit.line ?? line,
+            edit.column ?? column,
+            (edit.ops ?? []) as EditOp[],
+          );
           if (!result.ok) return json(res, result.status, { error: result.error });
           const changed = result.source !== source;
-          if (changed) await fs.writeFile(file, result.source, 'utf8');
-          return json(res, 200, { ok: true, changed });
+          const editorActions = changed
+            ? await saveEdit(
+                file,
+                slideId,
+                source,
+                result.source,
+                edits,
+                [{ ok: true }],
+                body.editorClientId,
+              )
+            : undefined;
+          return json(res, 200, { ok: true, changed, editorActions });
         });
       }
 
@@ -88,7 +191,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
         const body = (await readBody(req)) as { slideId?: string; assetPath?: string };
         const slideId = body.slideId ?? '';
         const assetPath = body.assetPath;
-        const file = resolveSlideEntryPath(ctx, slideId);
+        const file = sourceFile(slideId);
         if (!file) return json(res, 400, { error: 'invalid slideId' });
         if (typeof assetPath !== 'string' || !assetPath) {
           return json(res, 400, { error: 'missing assetPath' });
@@ -104,7 +207,10 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           const result = applyRevertAsset(source, assetPath);
           if (!result.ok) return json(res, result.status, { error: result.error });
           const changed = result.source !== source;
-          if (changed) await fs.writeFile(file, result.source, 'utf8');
+          if (changed) {
+            await fs.writeFile(file, result.source, 'utf8');
+            await publish(slideId, result.source);
+          }
           return json(res, 200, { ok: true, changed });
         });
       }
@@ -115,14 +221,23 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
       if (url.pathname === '/batch') {
         const body = (await readBody(req)) as EditBatchBody;
         const slideId = body.slideId ?? '';
-        const file = resolveSlideEntryPath(ctx, slideId);
+        const file = sourceFile(slideId);
         if (!file) return json(res, 400, { error: 'invalid slideId' });
         if (!Array.isArray(body.edits)) return json(res, 400, { error: 'missing edits' });
 
-        const edits = body.edits;
+        const requestedEdits = body.edits;
         return await withFileLock(file, async () => {
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
+          if (staleSource(source, body.baseRevision)) {
+            if (!body.dryRun && typeof body.baseRevision === 'string')
+              await publish(slideId, source);
+            return json(res, 409, {
+              error: 'The slide changed. Wait for the updated slide before saving.',
+            });
+          }
+          const edits = resolveEditorTargets(source, requestedEdits);
+          if (!edits) return json(res, 409, { error: 'The editor target changed.' });
 
           const { source: updated, results, structureBase } = applyEditBatch(source, edits);
           const changed = updated !== source;
@@ -130,18 +245,21 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           if (body.atomic && results.some((result) => !result.ok)) {
             return json(res, 200, { ok: true, changed: false, results, aborted: true });
           }
-          if (changed) await fs.writeFile(file, updated, 'utf8');
+          const editorActions = changed
+            ? await saveEdit(file, slideId, source, updated, edits, results, body.editorClientId)
+            : undefined;
           const undoToken =
             structureBase !== undefined && structureBase !== updated
               ? journalStructure({ file, before: structureBase, after: updated })
               : undefined;
-          return json(res, 200, { ok: true, changed, results, undoToken });
+          return json(res, 200, { ok: true, changed, results, undoToken, editorActions });
         });
       }
 
       if (url.pathname === '/restore') {
         const body = (await readBody(req)) as RestoreBody;
-        const file = resolveSlideEntryPath(ctx, body.slideId ?? '');
+        const slideId = body.slideId ?? '';
+        const file = sourceFile(slideId);
         if (!file) return json(res, 400, { error: 'invalid slideId' });
         const step = typeof body.token === 'string' ? structureJournal.get(body.token) : undefined;
         if (!step || step.file !== file) return json(res, 404, { error: 'nothing to restore' });
@@ -157,6 +275,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
             return json(res, 409, { error: 'the slide changed since this step was made' });
           }
           await fs.writeFile(file, to, 'utf8');
+          await publish(slideId, to);
           return json(res, 200, { ok: true });
         });
       }

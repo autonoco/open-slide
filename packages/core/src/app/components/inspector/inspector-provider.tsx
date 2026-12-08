@@ -25,6 +25,7 @@ import {
 import { type AddCommentInput, type SlideComment, useComments } from '@/lib/inspector/use-comments';
 import {
   type BatchResponse,
+  compiledEditorRevision,
   type Edit,
   type EditOp,
   type SourceLocation,
@@ -676,11 +677,17 @@ export function InspectorProvider({
   // Mutate bucket + DOM without recording history. Shared by `bufferOps`
   // (the public, history-recording entry point) and by `redo` closures.
   const applyOpsRaw = useCallback(
-    (line: number, column: number, anchor: HTMLElement | null, ops: EditOp[]) => {
+    (
+      line: number,
+      column: number,
+      anchor: HTMLElement | null,
+      ops: EditOp[],
+      revision = compiledEditorRevision(anchor),
+    ) => {
       const key = `${line}:${column}`;
       let bucket = pendingRef.current.get(key);
       if (!bucket) {
-        bucket = createBucket(line, column);
+        bucket = createBucket(line, column, revision);
         pendingRef.current.set(key, bucket);
       }
       const style = (anchor?.style ?? {}) as unknown as Record<string, string>;
@@ -845,11 +852,17 @@ export function InspectorProvider({
   // Restore the snapshotted values to bucket + DOM. Mirrors the bucket-empty
   // logic of `cancelEdits` so an undo back to the absolute baseline cleans up.
   const restoreSnapshot = useCallback(
-    (line: number, column: number, snaps: Snap[], recreate = false) => {
+    (
+      line: number,
+      column: number,
+      snaps: Snap[],
+      recreate = false,
+      revision = compiledEditorRevision(),
+    ) => {
       const key = `${line}:${column}`;
       let bucket = pendingRef.current.get(key);
       if (!bucket && recreate) {
-        bucket = createBucket(line, column);
+        bucket = createBucket(line, column, revision);
         pendingRef.current.set(key, bucket);
       }
       if (!bucket) return;
@@ -918,7 +931,8 @@ export function InspectorProvider({
         ? ensureInstanceId(target.anchor)
         : undefined;
       const snaps = snapshotForOps(target.line, target.column, target.anchor, ops);
-      applyOpsRaw(target.line, target.column, target.anchor, ops);
+      const revision = compiledEditorRevision(target.anchor);
+      applyOpsRaw(target.line, target.column, target.anchor, ops, revision);
       const textAfter = snapshotForOps(target.line, target.column, target.anchor, ops).filter(
         (snap) => snap.kind === 'text',
       );
@@ -949,9 +963,11 @@ export function InspectorProvider({
               target.column,
               findAnchor(target.line, target.column, instanceId),
               sharedOps,
+              revision,
             );
           }
-          if (textAfter.length) restoreSnapshot(target.line, target.column, textAfter, true);
+          if (textAfter.length)
+            restoreSnapshot(target.line, target.column, textAfter, true, revision);
           revealTargets(reveal, pageIndex);
         },
       });
@@ -975,11 +991,13 @@ export function InspectorProvider({
       const edits = input.map((edit) => ({
         ...edit,
         ...findSlideSource(edit.anchor, slideId, { hostOnly: true }),
+        sourceRevision: compiledEditorRevision(edit.anchor),
       }));
       const snapshots = edits.map((edit) =>
         snapshotForOps(edit.line, edit.column, edit.anchor, edit.ops),
       );
-      for (const edit of edits) applyOpsRaw(edit.line, edit.column, edit.anchor, edit.ops);
+      for (const edit of edits)
+        applyOpsRaw(edit.line, edit.column, edit.anchor, edit.ops, edit.sourceRevision);
       const reveal = edits.map(captureRevealTarget);
       history.record({
         coalesceKey,
@@ -993,7 +1011,13 @@ export function InspectorProvider({
         },
         redo: () => {
           for (const edit of edits)
-            applyOpsRaw(edit.line, edit.column, findAnchor(edit.line, edit.column), edit.ops);
+            applyOpsRaw(
+              edit.line,
+              edit.column,
+              findAnchor(edit.line, edit.column),
+              edit.ops,
+              edit.sourceRevision,
+            );
           revealTargets(reveal, pageIndex);
         },
       });
@@ -1014,12 +1038,12 @@ export function InspectorProvider({
   // Every DOM instance of the loc hides: removal edits the shared JSX, so
   // `.map()` items and reused components all disappear on save.
   const setRemovedRaw = useCallback(
-    (line: number, column: number, removed: boolean) => {
+    (line: number, column: number, removed: boolean, revision?: string) => {
       const key = `${line}:${column}`;
       let bucket = pendingRef.current.get(key);
       if (!bucket) {
         if (!removed) return;
-        bucket = createBucket(line, column);
+        bucket = createBucket(line, column, revision);
         pendingRef.current.set(key, bucket);
       }
       bucket.removed = removed;
@@ -1046,7 +1070,8 @@ export function InspectorProvider({
       if (!removed.length) return;
       const reveal = removed.map(captureRevealTarget);
       const apply = (value: boolean) => {
-        for (const target of removed) setRemovedRaw(target.line, target.column, value);
+        for (const target of removed)
+          setRemovedRaw(target.line, target.column, value, compiledEditorRevision(target.anchor));
       };
       apply(true);
       setSelection([]);
@@ -1200,6 +1225,18 @@ export function InspectorProvider({
       const committedBuckets = hasWorkerEditor && !dryRun ? snapshotBuckets(buckets) : null;
       if (!dryRun) setCommitting(true);
       try {
+        const revision = compiledEditorRevision();
+        if (
+          writes.some(
+            ({ bucket }) =>
+              bucket.sourceRevision !== undefined && bucket.sourceRevision !== revision,
+          )
+        ) {
+          wrote = false;
+          throw new Error(
+            'The slide changed while these edits were pending. Discard them and try again.',
+          );
+        }
         const response = await applyBatch(
           [...writes.map((p) => p.edit), ...extra],
           structure ? { dryRun, atomic: !dryRun } : undefined,
