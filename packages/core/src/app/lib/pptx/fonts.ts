@@ -174,6 +174,7 @@ function fetchGoogleFontsCss(family: string): Promise<string | null> {
         () => null,
       ),
     );
+    pending.catch(() => googleFontsCss.delete(key));
     googleFontsCss.set(key, pending);
   }
   return pending;
@@ -222,33 +223,41 @@ function hasText(el: Element): el is HTMLElement {
  */
 export async function prepareGoogleFonts(frames: HTMLElement[]): Promise<() => void> {
   webFonts = undefined;
-  const elements = frames.flatMap((f) => [f, ...f.querySelectorAll('*')]).filter(hasText);
+  // Read every element before pinning any: a pinned parent changes what its
+  // children inherit.
+  const elements = frames
+    .flatMap((f) => [f, ...f.querySelectorAll('*')])
+    .filter(hasText)
+    .map((el) => {
+      const cs = getComputedStyle(el);
+      return { el, stack: cs.fontFamily, face: `${cs.fontStyle} ${cs.fontWeight} 16px` };
+    });
   const css = new Set<string>();
   const targets = new Map<string, string>();
-  for (const el of elements) {
-    const stack = getComputedStyle(el).fontFamily;
+  for (const { stack } of elements) {
     if (!targets.has(stack)) targets.set(stack, await googleFamilyFor(stack, css));
   }
   const style = document.createElement('style');
   style.textContent = [...css].join('\n');
   document.head.appendChild(style);
-  const loads = new Set<string>();
-  for (const el of elements) {
-    const cs = getComputedStyle(el);
-    const stack = cs.fontFamily;
-    const target = targets.get(stack) ?? GOOGLE_GENERIC.sans;
-    const first = parseFontFamilies(stack).find(
-      (f) => f && (GENERIC.has(f.toLowerCase()) || isFontAvailable(f)),
-    );
-    const generic = first ? GENERIC.has(first.toLowerCase()) : true;
-    if (generic || first?.toLowerCase() !== target.toLowerCase()) {
-      el.style.setProperty('font-family', `"${target}"`, 'important');
+  try {
+    const loads = new Set<string>();
+    for (const { el, stack, face } of elements) {
+      const target = targets.get(stack) ?? GOOGLE_GENERIC.sans;
+      const first = parseFontFamilies(stack).find(
+        (f) => f && (GENERIC.has(f.toLowerCase()) || isFontAvailable(f)),
+      );
+      const generic = first ? GENERIC.has(first.toLowerCase()) : true;
+      if (generic || first?.toLowerCase() !== target.toLowerCase()) {
+        el.style.setProperty('font-family', `"${target}"`, 'important');
+      }
+      if (googleFonts.has(target.toLowerCase())) loads.add(`${face} "${target}"`);
     }
-    if (googleFonts.has(target.toLowerCase())) {
-      loads.add(`${cs.fontStyle} ${cs.fontWeight} 16px "${target}"`);
-    }
+    await Promise.all([...loads].map((font) => document.fonts.load(font)));
+  } catch (err) {
+    style.remove();
+    throw err;
   }
-  await Promise.all([...loads].map((font) => document.fonts.load(font)));
   return () => style.remove();
 }
 
