@@ -28,7 +28,7 @@ import {
   translation,
   withAlpha,
 } from './css';
-import { resolveFontFamily } from './fonts';
+import { type PptxTarget, resolveFontFamily } from './fonts';
 import type { ImageStore, LoadedImage } from './images';
 import {
   clampToSlide,
@@ -94,6 +94,7 @@ type Ctx = {
   color: ColorParser;
   segmenter: Intl.Segmenter | null;
   measureCanvas: CanvasRenderingContext2D | null;
+  target: PptxTarget;
 };
 
 export type MeasurePageOptions = {
@@ -102,6 +103,7 @@ export type MeasurePageOptions = {
   images: ImageStore;
   rasterizer: Rasterizer;
   color: ColorParser;
+  target?: PptxTarget;
 };
 
 export async function measurePage(options: MeasurePageOptions): Promise<SlideScene> {
@@ -117,6 +119,7 @@ export async function measurePage(options: MeasurePageOptions): Promise<SlideSce
     color: options.color,
     segmenter: typeof Intl !== 'undefined' && 'Segmenter' in Intl ? new Intl.Segmenter() : null,
     measureCanvas: document.createElement('canvas').getContext('2d'),
+    target: options.target ?? 'powerpoint',
   };
 
   const style = document.createElement('style');
@@ -1126,8 +1129,9 @@ function runStyle(ctx: Ctx, cs: CSSStyleDeclaration, inherited: Inherited): RunS
       }
     : null;
   return {
-    font: resolveFontFamily(cs.fontFamily),
+    font: resolveFontFamily(cs.fontFamily, ctx.target),
     sizePx: parsePx(cs.fontSize),
+    weight: Number.parseInt(cs.fontWeight, 10) || 400,
     bold: (Number.parseInt(cs.fontWeight, 10) || 400) >= 600,
     italic: cs.fontStyle !== 'normal',
     underline: inherited.decoration.underline || cs.textDecorationLine.includes('underline'),
@@ -1254,6 +1258,18 @@ function measureText(ctx: Ctx, cs: CSSStyleDeclaration, text: string): number {
   }
 }
 
+// Normal line height of the paragraph's own face, which Google Slides scales a
+// percentage line spacing by.
+function normalLineHeightOf(ctx: Ctx, lines: TextLine[]): number {
+  const c = ctx.measureCanvas;
+  const run = lines.find((l) => l.runs.length > 0)?.runs[0];
+  if (!c || !run) return Number.NaN;
+  const s = run.style;
+  c.font = `${s.italic ? 'italic' : 'normal'} ${s.weight} 100px "${s.font}"`;
+  const metrics = c.measureText('Hg');
+  return (metrics.fontBoundingBoxAscent + metrics.fontBoundingBoxDescent) / 100;
+}
+
 function paintText(ctx: Ctx, m: Measured, atoms: Atom[]): void {
   if (atoms.length === 0) return;
   const lines = fillEmptyLines(groupAtomsIntoLines(atoms));
@@ -1288,6 +1304,7 @@ function paintText(ctx: Ctx, m: Measured, atoms: Atom[]): void {
         marginLeftPx: marker ? marker.width : 0,
         indentPx: paragraphs.length === 0 && marker ? -marker.width : 0,
         endSizePx: lines[i].sizePx,
+        normalLineHeight: Number.NaN,
       };
       currentPitch = pitch;
       paragraphs.push(current);
@@ -1295,6 +1312,7 @@ function paintText(ctx: Ctx, m: Measured, atoms: Atom[]): void {
     current.lines.push(textLines[i]);
     height += Math.max(1, pitch);
   }
+  for (const para of paragraphs) para.normalLineHeight = normalLineHeightOf(ctx, para.lines);
 
   const left = Math.min(...lines.map((l) => l.left)) - (marker ? marker.width : 0);
   const right = Math.max(...lines.map((l) => l.right));

@@ -121,6 +121,7 @@ export const zhCN: Locale = {
     exportAsPdf: '导出为 PDF',
     exportAsImagePptx: '导出图片 PPTX',
     exportAsPptx: '导出 PPTX',
+    exportAsGoogleSlidesPptx: '导出为 Google 幻灯片',
     pdfExportFailed: 'PDF 导出失败',
     pptxExportFailed: 'PPTX 导出失败',
     imagePptxExportFailed: 'PPTX 导出失败',

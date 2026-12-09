@@ -1,4 +1,6 @@
 import { downloadBlob } from './dom';
+import type { PptxTarget } from './pptx/fonts';
+import { waitForFonts } from './print-ready';
 import { CANVAS_HEIGHT, CANVAS_WIDTH, type SlideModule } from './sdk';
 
 const CAPTURE_CLASS = 'os-pptx-capture';
@@ -20,17 +22,19 @@ export type PptxExportProgress = {
 type ProgressFn = (progress: PptxExportProgress) => void;
 
 async function loadPipeline() {
-  const [render, measure, images, raster, color, ooxml, fflate] = await Promise.all([
+  const [render, measure, images, raster, color, ooxml, fonts, fflate] = await Promise.all([
     import('./pptx/render'),
     import('./pptx/measure'),
     import('./pptx/images'),
     import('./pptx/raster'),
     import('./pptx/color'),
     import('./pptx/ooxml'),
+    import('./pptx/fonts'),
     import('fflate'),
   ]);
   return {
     ...render,
+    ...fonts,
     ...measure,
     ...images,
     ...raster,
@@ -44,11 +48,16 @@ function download(
   files: Record<string, Uint8Array>,
   zip: (f: Record<string, Uint8Array>) => Uint8Array,
   mime: string,
-  slideId: string,
+  fileName: string,
 ) {
   const zipped = zip(files);
-  downloadBlob(new Blob([zipped as BlobPart], { type: mime }), `${slideId}.pptx`);
+  downloadBlob(new Blob([zipped as BlobPart], { type: mime }), fileName);
 }
+
+export type PptxExportOptions = {
+  /** `google-slides` writes a PPTX tuned for import into Google Slides. */
+  target?: PptxTarget;
+};
 
 /**
  * Converts every page into native PowerPoint objects: text boxes with the browser's
@@ -59,15 +68,22 @@ export async function exportSlideAsPptx(
   slide: SlideModule,
   slideId: string,
   onProgress?: ProgressFn,
+  options: PptxExportOptions = {},
 ): Promise<void> {
   const pages = slide.default ?? [];
   if (pages.length === 0) return;
   const total = pages.length;
+  const target = options.target ?? 'powerpoint';
   onProgress?.({ phase: 'processing', current: 0, total, percent: 0 });
 
   const lib = await loadPipeline();
   const mounted = await lib.mountDeckOffscreen(slide, CAPTURE_CLASS);
+  let releaseFonts = () => {};
   try {
+    if (target === 'google-slides') {
+      releaseFonts = await lib.prepareGoogleFonts(mounted.frames);
+      await waitForFonts();
+    }
     const images = new lib.ImageStore();
     const color = lib.createColorNormalizer();
     const slides = [];
@@ -80,6 +96,7 @@ export async function exportSlideAsPptx(
           images,
           rasterizer: new lib.Rasterizer(frame),
           color,
+          target,
         }),
       );
       onProgress?.({
@@ -91,13 +108,14 @@ export async function exportSlideAsPptx(
     }
     onProgress?.({ phase: 'generating', current: total, total, percent: 98 });
     download(
-      lib.buildPptxFiles({ slides, images: images.images }),
+      lib.buildPptxFiles({ slides, images: images.images }, { target }),
       lib.zipSync,
       lib.PPTX_MIME,
-      slideId,
+      target === 'google-slides' ? `${slideId}.google-slides.pptx` : `${slideId}.pptx`,
     );
   } finally {
     onProgress?.({ phase: 'done', current: total, total, percent: 100 });
+    releaseFonts();
     mounted.dispose();
   }
 }
@@ -160,7 +178,7 @@ export async function exportSlideAsImagePptx(
       lib.buildPptxFiles({ slides, images: images.images }),
       lib.zipSync,
       lib.PPTX_MIME,
-      slideId,
+      `${slideId}.pptx`,
     );
   } finally {
     onProgress?.({ phase: 'done', current: total, total, percent: 100 });

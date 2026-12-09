@@ -123,6 +123,7 @@ export const es: Locale = {
     exportAsPdf: 'Exportar como PDF',
     exportAsImagePptx: 'Exportar como PPTX (imágenes)',
     exportAsPptx: 'Exportar como PPTX',
+    exportAsGoogleSlidesPptx: 'Exportar para Google Slides',
     pdfExportFailed: 'Error al exportar PDF',
     pptxExportFailed: 'Error al exportar PPTX',
     imagePptxExportFailed: 'Error al exportar PPTX',

@@ -731,6 +731,18 @@ export function Slide() {
     });
   };
 
+  const exportGoogleSlidesPptx = async () => {
+    if (!slide || exporting) return;
+    await runProgressExport<PptxExportProgress>({
+      kind: 'pptx',
+      initial: { phase: 'processing', current: 0, total: pages.length, percent: 0 },
+      failedMessage: t.slide.pptxExportFailed,
+      renderToast: (progress) => <PptxProgressToast progress={progress} />,
+      run: (onProgress) =>
+        exportSlideAsPptx(slide, slideId, onProgress, { target: 'google-slides' }),
+    });
+  };
+
   const exportImagePptx = async () => {
     if (!slide || exporting) return;
     await runProgressExport<PptxExportProgress>({
@@ -756,6 +768,10 @@ export function Slide() {
       <DropdownMenuItem disabled={exporting} onClick={exportPptx}>
         <Presentation />
         {t.slide.exportAsPptx}
+      </DropdownMenuItem>
+      <DropdownMenuItem disabled={exporting} onClick={exportGoogleSlidesPptx}>
+        <Presentation />
+        {t.slide.exportAsGoogleSlidesPptx}
       </DropdownMenuItem>
       <DropdownMenuItem disabled={exporting} onClick={exportImagePptx}>
         <FileImage />
@@ -1138,6 +1154,7 @@ export function Slide() {
                 onExportHtml: exportHtml,
                 onExportPdf: exportPdf,
                 onExportPptx: exportPptx,
+                onExportGoogleSlidesPptx: exportGoogleSlidesPptx,
                 onExportImagePptx: exportImagePptx,
                 onGoToPage: goTo,
               }}

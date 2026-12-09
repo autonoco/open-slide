@@ -15,6 +15,7 @@ const PNG_1PX = Uint8Array.from(
 const style: RunStyle = {
   font: 'Inter',
   sizePx: 40,
+  weight: 700,
   bold: true,
   italic: false,
   underline: false,
@@ -72,6 +73,7 @@ const deck: DeckScene = {
               marginLeftPx: 20,
               indentPx: -20,
               endSizePx: 40,
+              normalLineHeight: Number.NaN,
               lines: [
                 { runs: [{ text: 'Hello <world> & "friends"', style }], sizePx: 40 },
                 { runs: [], sizePx: 40 },
@@ -205,6 +207,7 @@ describe('buildPptxFiles', () => {
                   marginLeftPx: 0,
                   indentPx: 0,
                   endSizePx: 40,
+                  normalLineHeight: Number.NaN,
                   lines: [
                     {
                       runs: [

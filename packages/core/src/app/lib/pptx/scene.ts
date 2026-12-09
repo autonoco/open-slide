@@ -67,6 +67,8 @@ export type TextShadow = { blur: number; dist: number; dirDeg: number; color: Rg
 export type RunStyle = {
   font: string;
   sizePx: number;
+  /** CSS numeric weight (100–900); `bold` stays the PowerPoint flag. */
+  weight: number;
   bold: boolean;
   italic: boolean;
   underline: boolean;
@@ -96,6 +98,8 @@ export type Paragraph = {
   marginLeftPx: number;
   indentPx: number;
   endSizePx: number;
+  /** The face's normal line height (ascent + descent) as a multiple of font size; NaN when unmeasured. */
+  normalLineHeight: number;
 };
 
 export type TextNode = NodeBase & {
