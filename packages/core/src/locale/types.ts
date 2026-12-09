@@ -128,6 +128,7 @@ export type Locale = {
     exportAsPdf: string;
     exportAsImagePptx: string;
     exportAsPptx: string;
+    exportAsGoogleSlidesPptx: string;
     pdfExportFailed: string;
     pptxExportFailed: string;
     imagePptxExportFailed: string;

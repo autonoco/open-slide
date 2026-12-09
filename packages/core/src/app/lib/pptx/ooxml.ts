@@ -1,5 +1,6 @@
 import { strToU8 } from 'fflate';
 import { type Radii, type Rgba, toHex } from './css';
+import { googleTypeface, type PptxTarget } from './fonts';
 import type {
   Bullet,
   DeckScene,
@@ -55,7 +56,13 @@ export function escapeXml(value: string): string {
     .replace(/"/g, '&quot;');
 }
 
-export function buildPptxFiles(deck: DeckScene): Record<string, Uint8Array> {
+export type BuildPptxOptions = { target?: PptxTarget };
+
+export function buildPptxFiles(
+  deck: DeckScene,
+  options: BuildPptxOptions = {},
+): Record<string, Uint8Array> {
+  const target = options.target ?? 'powerpoint';
   const files: Record<string, Uint8Array> = {};
   const n = deck.slides.length;
   const hasNotes = deck.slides.some((s) => s.notes);
@@ -85,7 +92,7 @@ export function buildPptxFiles(deck: DeckScene): Record<string, Uint8Array> {
   deck.slides.forEach((slide, i) => {
     const idx = i + 1;
     const rels = new SlideRels();
-    const xml = slideXml(slide, rels, imageById);
+    const xml = slideXml(slide, rels, imageById, target);
     files[`ppt/slides/slide${idx}.xml`] = strToU8(xml);
     files[`ppt/slides/_rels/slide${idx}.xml.rels`] = strToU8(
       slideRelsXml(rels, slide.notes ? idx : null),
@@ -280,8 +287,9 @@ export function slideXml(
   slide: SlideScene,
   rels: SlideRels,
   imageById: Map<number, SceneImage>,
+  target: PptxTarget = 'powerpoint',
 ): string {
-  const ctx: EmitContext = { rels, imageById, nextId: 2 };
+  const ctx: EmitContext = { rels, imageById, nextId: 2, target };
   const bg = slide.background
     ? `<p:bg><p:bgPr>${fillXml(slide.background, ctx)}<a:effectLst/></p:bgPr></p:bg>`
     : '';
@@ -293,6 +301,7 @@ type EmitContext = {
   rels: SlideRels;
   imageById: Map<number, SceneImage>;
   nextId: number;
+  target: PptxTarget;
 };
 
 function nodeXml(node: SceneNode, ctx: EmitContext): string {
@@ -343,13 +352,58 @@ function cropXml(crop: PictureNode['crop']): string {
 function textXml(node: TextNode, ctx: EmitContext): string {
   const id = ctx.nextId++;
   const paragraphs = node.paragraphs.map((p) => paragraphXml(p, ctx)).join('');
-  return `<p:sp><p:nvSpPr>${nvPr(id, node.name)}<p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr>${xfrmXml(node)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" rtlCol="0" anchor="t"><a:noAutofit/></a:bodyPr><a:lstStyle/>${paragraphs}</p:txBody></p:sp>`;
+  const google = ctx.target === 'google-slides';
+  const box = google ? { ...node, box: googleTextBox(node) } : node;
+  // Google Slides ignores wrap="none" and wraps at the box edge instead.
+  const wrap = google ? 'square' : 'none';
+  return `<p:sp><p:nvSpPr>${nvPr(id, node.name)}<p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr>${xfrmXml(box)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap="${wrap}" lIns="0" tIns="0" rIns="0" bIns="0" rtlCol="0" anchor="t"><a:noAutofit/></a:bodyPr><a:lstStyle/>${paragraphs}</p:txBody></p:sp>`;
+}
+
+const GOOGLE_SLACK_RATIO = 0.08;
+const GOOGLE_SLACK_MIN_EM = 0.6;
+
+/**
+ * Widens a measured text box so Google's own line breaking never moves a word,
+ * putting the extra width on the side the alignment leaves free. DrawingML rotates
+ * around the box center, so the center moves along the rotated text axis.
+ */
+export function googleTextBox(node: TextNode): Rect {
+  const em = Math.max(
+    0,
+    ...node.paragraphs.flatMap((p) => p.lines.flatMap((l) => l.runs.map((r) => r.style.sizePx))),
+  );
+  const extra = Math.max(node.box.w * GOOGLE_SLACK_RATIO, em * GOOGLE_SLACK_MIN_EM);
+  const align = node.paragraphs[0]?.align;
+  const before = align === 'ctr' ? extra / 2 : align === 'r' ? extra : 0;
+  const shift = extra / 2 - before;
+  const angle = (node.rotationDeg * Math.PI) / 180;
+  const w = node.box.w + extra;
+  const cx = node.box.x + node.box.w / 2 + shift * Math.cos(angle);
+  const cy = node.box.y + node.box.h / 2 + shift * Math.sin(angle);
+  return { x: cx - w / 2, y: cy - node.box.h / 2, w, h: node.box.h };
+}
+
+/**
+ * Google Slides converts point line spacing into a percentage of the font size,
+ * then applies it to the face's own normal line height. Writing the percentage of
+ * that normal height keeps the measured pitch.
+ */
+function googleLineSpacingXml(p: Paragraph): string | null {
+  const sizePx = p.lines.find((l) => l.runs.length > 0)?.sizePx ?? p.endSizePx;
+  if (!(sizePx > 0) || !Number.isFinite(p.normalLineHeight) || p.normalLineHeight <= 0) {
+    return null;
+  }
+  const pct = Math.round((p.lineSpacingPx / (sizePx * p.normalLineHeight)) * 100000);
+  return `<a:spcPct val="${pct}"/>`;
 }
 
 function paragraphXml(p: Paragraph, ctx: EmitContext): string {
   const marL = p.marginLeftPx > 0 ? ` marL="${px(p.marginLeftPx)}"` : '';
   const indent = p.indentPx !== 0 ? ` indent="${px(p.indentPx)}"` : '';
-  const pPr = `<a:pPr${marL}${indent} algn="${p.align}"><a:lnSpc><a:spcPts val="${pxToHundredthsPt(p.lineSpacingPx)}"/></a:lnSpc><a:spcBef><a:spcPts val="0"/></a:spcBef><a:spcAft><a:spcPts val="0"/></a:spcAft>${bulletXml(p.bullet)}</a:pPr>`;
+  const spacing =
+    (ctx.target === 'google-slides' ? googleLineSpacingXml(p) : null) ??
+    `<a:spcPts val="${pxToHundredthsPt(p.lineSpacingPx)}"/>`;
+  const pPr = `<a:pPr${marL}${indent} algn="${p.align}"><a:lnSpc>${spacing}</a:lnSpc><a:spcBef><a:spcPts val="0"/></a:spcBef><a:spcAft><a:spcPts val="0"/></a:spcAft>${bulletXml(p.bullet)}</a:pPr>`;
   const body = p.lines
     .map((line, i) => {
       const runs = line.runs.map((r) => runXml(r, ctx)).join('');
@@ -378,10 +432,14 @@ function sz(sizePx: number): number {
 function runXml(run: Run, ctx: EmitContext): string {
   const s = run.style;
   const link = s.link ? `<a:hlinkClick r:id="${ctx.rels.hyperlink(s.link)}"/>` : '';
+  const face =
+    ctx.target === 'google-slides'
+      ? googleTypeface(s.font, s.weight)
+      : { typeface: s.font, bold: s.bold };
   const attrs = [
     'lang="en-US"',
     `sz="${sz(s.sizePx)}"`,
-    s.bold ? 'b="1"' : '',
+    face.bold ? 'b="1"' : '',
     s.italic ? 'i="1"' : '',
     s.underline ? 'u="sng"' : '',
     s.strike ? 'strike="sngStrike"' : '',
@@ -401,7 +459,7 @@ function runXml(run: Run, ctx: EmitContext): string {
   const shadow = s.shadow
     ? `<a:effectLst><a:outerShdw blurRad="${px(s.shadow.blur)}" dist="${px(s.shadow.dist)}" dir="${degrees(s.shadow.dirDeg)}" algn="ctr" rotWithShape="0">${colorXml(s.shadow.color)}</a:outerShdw></a:effectLst>`
     : '';
-  const font = escapeXml(s.font);
+  const font = escapeXml(face.typeface);
   return `<a:r><a:rPr ${attrs}>${outline}<a:solidFill>${colorXml(s.color)}</a:solidFill>${shadow}<a:latin typeface="${font}"/><a:ea typeface="${font}"/><a:cs typeface="${font}"/>${link}</a:rPr><a:t>${escapeXml(run.text)}</a:t></a:r>`;
 }
 

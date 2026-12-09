@@ -122,6 +122,7 @@ export const ja: Locale = {
     exportAsPdf: 'PDF として書き出し',
     exportAsImagePptx: '画像 PPTX として書き出し',
     exportAsPptx: 'PPTX として書き出し',
+    exportAsGoogleSlidesPptx: 'Google スライド用に書き出し',
     pdfExportFailed: 'PDF の書き出しに失敗しました',
     pptxExportFailed: 'PPTX の書き出しに失敗しました',
     imagePptxExportFailed: 'PPTX の書き出しに失敗しました',

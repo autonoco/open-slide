@@ -36,6 +36,7 @@ export type SlideCommandHandlers = {
   onExportHtml: () => void;
   onExportPdf: () => void;
   onExportPptx: () => void;
+  onExportGoogleSlidesPptx: () => void;
   onExportImagePptx: () => void;
   onGoToPage: (index: number) => void;
 };
@@ -172,6 +173,14 @@ export function SlideCommandMenu({
             keywords: ['export', 'pptx', 'powerpoint', 'download', 'editable'],
             disabled: exporting,
             run: handlers.onExportPptx,
+          },
+          {
+            id: 'export-google-slides-pptx',
+            label: t.slide.exportAsGoogleSlidesPptx,
+            icon: <Presentation />,
+            keywords: ['export', 'pptx', 'google', 'slides', 'download', 'editable'],
+            disabled: exporting,
+            run: handlers.onExportGoogleSlidesPptx,
           },
           {
             id: 'export-image-pptx',

@@ -121,6 +121,7 @@ export const zhTW: Locale = {
     exportAsPdf: '匯出為 PDF',
     exportAsImagePptx: '匯出圖片 PPTX',
     exportAsPptx: '匯出 PPTX',
+    exportAsGoogleSlidesPptx: '匯出為 Google 簡報',
     pdfExportFailed: 'PDF 匯出失敗',
     pptxExportFailed: 'PPTX 匯出失敗',
     imagePptxExportFailed: 'PPTX 匯出失敗',
