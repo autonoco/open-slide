@@ -145,15 +145,19 @@ let reachable: Promise<void> | undefined;
 // A known family proves the API is reachable, so a failed request for another
 // family means the API refused it rather than the network being down.
 function assertGoogleFontsReachable(): Promise<void> {
-  reachable ??= fetch(googleFontsUrl('Inter')).then(
-    (res) => {
-      if (!res.ok) throw new Error(`Google Fonts answered ${res.status}`);
-    },
-    (err: unknown) => {
+  reachable ??= fetch(googleFontsUrl('Inter'))
+    .then(
+      (res) => {
+        if (!res.ok) throw new Error(`Google Fonts answered ${res.status}`);
+      },
+      (err: unknown) => {
+        throw new Error(`Google Fonts is unreachable: ${String(err)}`);
+      },
+    )
+    .catch((err: unknown) => {
       reachable = undefined;
-      throw new Error(`Google Fonts is unreachable: ${String(err)}`);
-    },
-  );
+      throw err;
+    });
   return reachable;
 }
 
@@ -174,7 +178,13 @@ function fetchGoogleFontsCss(family: string): Promise<string | null> {
         () => null,
       ),
     );
-    pending.catch(() => googleFontsCss.delete(key));
+    // Keep only served CSS: a refusal and a dropped connection look the same here.
+    pending.then(
+      (css) => {
+        if (css === null) googleFontsCss.delete(key);
+      },
+      () => googleFontsCss.delete(key),
+    );
     googleFontsCss.set(key, pending);
   }
   return pending;
