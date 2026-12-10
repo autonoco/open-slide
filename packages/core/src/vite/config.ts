@@ -46,6 +46,7 @@ const CORE_VERSION = readCoreVersion();
 // outside the app root — and, under pnpm or in a workspace, outside the user's
 // project too — so Vite's fs guard would refuse to serve them.
 const RUNTIME_ASSET_ROOTS = resolveRuntimeAssetRoots();
+const BUILD_MANIFEST_FILE = 'open-slide-manifest.json';
 
 function resolveRuntimeAssetRoots(): string[] {
   const require = createRequire(import.meta.url);
@@ -181,6 +182,8 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
     build: {
       outDir: path.resolve(userCwd, 'dist'),
       emptyOutDir: true,
+      // Not Vite's default `.vite/manifest.json`: hosts that reject dotfiles would drop it.
+      manifest: BUILD_MANIFEST_FILE,
     },
   };
 }
