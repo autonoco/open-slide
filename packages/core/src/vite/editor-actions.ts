@@ -13,19 +13,42 @@ import {
 import { parseSource, walkJsx } from '../editing/babel-walk.ts';
 import type { BatchEdit, BatchEditResult } from '../editing/batch-edit.ts';
 
+export const EDITOR_RELAY_TIMEOUT_MS = 1000;
+
 const sequences = new WeakMap<ViteDevServer, number>();
 
 export async function broadcastEditorActions(
   server: ViteDevServer,
   update: EditorActions,
   relay?: EditorActionRelay,
-): Promise<EditorActions> {
+): Promise<EditorActions | undefined> {
   const sequence = (sequences.get(server) ?? 0) + 1;
   sequences.set(server, sequence);
   const message = { ...update, sequence };
-  if (relay) await relay(message);
-  else server.ws.send(EDITOR_ACTION_EVENT, message);
-  return message;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (relay) {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const error = new Error('editor action relay timed out');
+          reject(error);
+          controller.abort(error);
+        }, EDITOR_RELAY_TIMEOUT_MS);
+      });
+      await Promise.race([relay(message, controller.signal), timeout]);
+    } else {
+      server.ws.send(EDITOR_ACTION_EVENT, message);
+    }
+    return message;
+  } catch (error) {
+    server.config.logger.error(
+      `[open-slide] Editor action delivery failed for ${update.slideId}: ${String(error)}`,
+    );
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function actionOrigin(value: unknown): string | undefined {

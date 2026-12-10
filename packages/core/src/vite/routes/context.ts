@@ -37,6 +37,12 @@ export function makeContext(opts: ApiPluginOptions): ApiContext {
   const slidesRoot = path.resolve(userCwd, slidesDir);
   const globalAssetsRoot = path.resolve(userCwd, assetsDir);
   const manifestPath = foldersManifestPath(slidesRoot);
+  const editorActionSourceRoot = opts.editorActionSourceDir
+    ? path.resolve(userCwd, opts.editorActionSourceDir)
+    : undefined;
+  if (editorActionSourceRoot === slidesRoot) {
+    throw new Error('Lazy editor source and Vite output must use separate directories.');
+  }
   return {
     userCwd,
     slidesDir,
@@ -44,10 +50,9 @@ export function makeContext(opts: ApiPluginOptions): ApiContext {
     globalAssetsRoot,
     manifestPath,
     coreVersion: opts.coreVersion,
-    agentEnabled: opts.agentEnabled,
+    agentEnabled: opts.agentEnabled && !editorActionSourceRoot,
     editorActionBroadcasts: opts.editorActionBroadcasts ?? false,
-    editorActionSourceRoot:
-      opts.editorActionSourceDir && path.resolve(userCwd, opts.editorActionSourceDir),
+    editorActionSourceRoot,
     editorActionRelay: opts.editorActionRelay,
   };
 }

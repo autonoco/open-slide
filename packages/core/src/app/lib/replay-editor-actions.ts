@@ -56,6 +56,7 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
   if (relayUrl) relayUrl.protocol = relayUrl.protocol === 'https:' ? 'wss:' : 'ws:';
   const socket = relayUrl ? new WebSocket(relayUrl) : undefined;
   const history = new Map<string, EditorActions[]>();
+  const receipts = new WeakSet<EditorActions>();
   const applied = new WeakMap<HTMLElement, { compiled: string; visible: string }>();
 
   function reconcile(elements: Iterable<HTMLElement>, notifyRevision?: string) {
@@ -64,7 +65,8 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
       const target = element.getAttribute(EDITOR_ACTION_TARGET_ATTR);
       const slide = element.getAttribute(EDITOR_ACTION_SLIDE_ATTR);
       const compiled = element.getAttribute(EDITOR_ACTION_REVISION_ATTR);
-      if (!target || !slide || !compiled || element.closest('[data-slide-editing]')) continue;
+      if (!target || !slide || !compiled) continue;
+      const editing = element.closest('[data-slide-editing]');
       const revisions = history.get(slide);
       if (!revisions) continue;
       const prior = applied.get(element);
@@ -74,8 +76,10 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
       for (const update of revisions.slice(start)) {
         if (update.baseRevision !== revision) break;
         const operations = update.actions.filter((action) => action.target === target);
-        const effects = operations.map((action) => planAction(element, action));
-        if (effects.some((effect) => !effect)) break;
+        const ownSave = receipts.has(update);
+        if (!ownSave && editing) break;
+        const effects = editing ? [] : operations.map((action) => planAction(element, action));
+        if (!ownSave && effects.some((effect) => !effect)) break;
         for (const effect of effects) effect?.();
         revision = update.revision;
         if (notifyRevision === update.revision && effects.length) matchingTargets++;
@@ -93,7 +97,7 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
       observer.observe(document.documentElement, {
         childList: true,
         subtree: true,
-        attributeFilter: [EDITOR_ACTION_REVISION_ATTR, 'data-slide-editing'],
+        attributeFilter: [EDITOR_ACTION_REVISION_ATTR, 'data-slide-editing', 'style'],
       });
     }
     const revisions = history.get(update.slideId) ?? [];
@@ -120,15 +124,21 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
 
   function onAcknowledgement(event: Event) {
     const { detail } = event as CustomEvent<EditorActions>;
-    if (detail?.editorClientId && detail.editorClientId === editorActionClientId())
+    if (detail?.editorClientId && detail.editorClientId === editorActionClientId()) {
+      receipts.add(detail);
       remember(detail, false);
+    }
   }
 
   const observer = new MutationObserver((records) => {
     if (!history.size) return;
     const targets = new Set<HTMLElement>();
     for (const record of records) {
-      if (record.type === 'attributes' && record.target instanceof HTMLElement) {
+      if (
+        record.type === 'attributes' &&
+        record.target instanceof HTMLElement &&
+        record.target.matches(TARGETS)
+      ) {
         targets.add(record.target);
       }
       for (const node of record.addedNodes) {

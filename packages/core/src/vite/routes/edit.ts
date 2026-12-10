@@ -1,10 +1,8 @@
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import type { ViteDevServer } from 'vite';
 import { applyEditBatch, type BatchEdit, type BatchEditResult } from '../../editing/batch-edit.ts';
 import { applyEdit, type EditOp } from '../../editing/edit-ops.ts';
 import { applyRevertAsset } from '../../editing/revert-asset.ts';
-import { resolveSlideEntry } from '../../editing/slide-ops.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
 import {
   actionOrigin,
@@ -15,13 +13,8 @@ import {
   resolveEditorTargets,
 } from '../editor-actions.ts';
 import { withFileLock } from '../file-lock.ts';
-import {
-  type ApiContext,
-  json,
-  readBody,
-  readSlideSource,
-  resolveSlideEntryPath,
-} from './context.ts';
+import { slideSource, withSlideLifecycleLock } from '../slide-source.ts';
+import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
 
 // POST /__edit                applyEdit({ slideId, line, column, ops })
 // POST /__edit/revert-asset   applyRevertAsset({ slideId, assetPath })
@@ -71,20 +64,7 @@ function journalStructure(step: StructureStep): string {
 
 export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void {
   const sourceRoot = ctx.editorActionSourceRoot;
-  const sourceFile = (slideId: string) => resolveSlideEntry(sourceRoot ?? ctx.slidesRoot, slideId);
-
-  async function publish(slideId: string, source: string) {
-    if (!sourceRoot) return;
-    const entry = resolveSlideEntryPath(ctx, slideId);
-    if (!entry || (await readSlideSource(entry)) === source) return;
-    const temp = `${entry}.${randomUUID()}.tmp`;
-    try {
-      await fs.writeFile(temp, source, 'utf8');
-      await fs.rename(temp, entry);
-    } finally {
-      await fs.rm(temp, { force: true });
-    }
-  }
+  const { entry: sourceFile, publish, publishSaved } = slideSource(ctx.slidesRoot, sourceRoot);
 
   if (sourceRoot)
     server.middlewares.use(async (req, _res, next) => {
@@ -94,10 +74,12 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
       const file = slideId && sourceFile(slideId);
       if (!file || !slideId) return next();
       try {
-        await withFileLock(file, async () => {
-          const source = await readSlideSource(file);
-          if (source !== null) await publish(slideId, source);
-        });
+        await withSlideLifecycleLock(ctx.slidesRoot, () =>
+          withFileLock(file, async () => {
+            const source = await readSlideSource(file);
+            if (source !== null) await publish(slideId, source);
+          }),
+        );
         next();
       } catch (error) {
         next(error);
@@ -117,13 +99,12 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
       ? describeEditorActions(slideId, source, updated, edits, results)
       : null;
     await fs.writeFile(file, updated, 'utf8');
-    if (message) {
+    if (message && coversEditorEdits(message, edits)) {
       if (ctx.editorActionRelay) message.editorClientId = actionOrigin(editorClientId);
       const receipt = await broadcastEditorActions(server, message, ctx.editorActionRelay);
-      if (!coversEditorEdits(message, edits)) await publish(slideId, updated);
-      return receipt.editorClientId ? receipt : undefined;
+      if (receipt) return receipt.editorClientId ? receipt : undefined;
     }
-    await publish(slideId, updated);
+    await publishSaved(server, slideId, updated);
   }
 
   function staleSource(source: string, revision?: string): boolean {
@@ -209,7 +190,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           const changed = result.source !== source;
           if (changed) {
             await fs.writeFile(file, result.source, 'utf8');
-            await publish(slideId, result.source);
+            await publishSaved(server, slideId, result.source);
           }
           return json(res, 200, { ok: true, changed });
         });
@@ -275,7 +256,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
             return json(res, 409, { error: 'the slide changed since this step was made' });
           }
           await fs.writeFile(file, to, 'utf8');
-          await publish(slideId, to);
+          await publishSaved(server, slideId, to);
           return json(res, 200, { ok: true });
         });
       }

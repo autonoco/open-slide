@@ -137,15 +137,19 @@ export function duplicateSlideDir(
   slidesRoot: string,
   slideId: string,
   desiredId?: string,
+  authoringSource?: string,
 ): Promise<DuplicateResult> {
   const root = path.resolve(slidesRoot);
-  return withSlidesRootLock(root, () => duplicateSlideDirLocked(root, slideId, desiredId));
+  return withSlidesRootLock(root, () =>
+    duplicateSlideDirLocked(root, slideId, desiredId, authoringSource),
+  );
 }
 
 async function duplicateSlideDirLocked(
   root: string,
   slideId: string,
   desiredId?: string,
+  authoringSource?: string,
 ): Promise<DuplicateResult> {
   if (!SLIDE_ID_RE.test(slideId)) return { ok: false, status: 400, error: 'invalid slideId' };
 
@@ -191,7 +195,7 @@ async function duplicateSlideDirLocked(
   const srcEntry = path.join(srcDir, 'index.tsx');
   let copiedEntrySource: string;
   try {
-    const source = await fs.readFile(srcEntry, 'utf8');
+    const source = authoringSource ?? (await fs.readFile(srcEntry, 'utf8'));
     const metaTitle = readMetaTitleInSource(source);
     if (metaTitle.kind === 'unsupported') {
       return { ok: false, status: 422, error: 'could not update copied slide title' };

@@ -15,13 +15,10 @@ import {
   updateMarkerNote,
 } from '../../editing/comments.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
-import {
-  type ApiContext,
-  json,
-  readBody,
-  readSlideSource,
-  resolveSlideEntryPath,
-} from './context.ts';
+import { editorSourceRevision } from '../editor-actions.ts';
+import { withFileLock } from '../file-lock.ts';
+import { slideSource } from '../slide-source.ts';
+import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
 
 // GET    /__comments        list markers for ?slideId=…
 // POST   /__comments/add    add marker { slideId, line, column?, text, hint?, rect?, page? }
@@ -36,9 +33,11 @@ type AddCommentBody = {
   hint?: string;
   rect?: unknown;
   page?: unknown;
+  baseRevision?: string;
 };
 
 export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): void {
+  const slides = slideSource(ctx.slidesRoot, ctx.editorActionSourceRoot);
   server.middlewares.use('/__comments', async (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://local');
     const method = req.method ?? 'GET';
@@ -46,7 +45,7 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
     try {
       if (method === 'GET' && url.pathname === '/') {
         const slideId = url.searchParams.get('slideId') ?? '';
-        const file = resolveSlideEntryPath(ctx, slideId);
+        const file = slides.entry(slideId);
         if (!file) return json(res, 400, { error: 'invalid slideId' });
         const source = await readSlideSource(file);
         if (source === null) return json(res, 404, { error: 'slide not found' });
@@ -60,40 +59,48 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
         }
         const body = (await readBody(req)) as AddCommentBody;
         const slideId = body.slideId ?? '';
-        const file = resolveSlideEntryPath(ctx, slideId);
+        const file = slides.entry(slideId);
         if (!file) return json(res, 400, { error: 'invalid slideId' });
-        if (!body.line || body.line < 1) return json(res, 400, { error: 'invalid line' });
-        if (!body.text || typeof body.text !== 'string') {
+        const { line, text } = body;
+        if (!line || line < 1) return json(res, 400, { error: 'invalid line' });
+        if (!text || typeof text !== 'string') {
           return json(res, 400, { error: 'missing text' });
         }
 
-        const source = await readSlideSource(file);
-        if (source === null) return json(res, 404, { error: 'slide not found' });
+        return await withFileLock(file, async () => {
+          const source = await readSlideSource(file);
+          if (source === null) return json(res, 404, { error: 'slide not found' });
 
-        const plan = findInsertion(source, body.line, body.column);
-        if (!plan) {
-          return json(res, 422, {
-            error:
-              'could not find a JSX container around line ' +
-              `${body.line}. Try clicking a different element.`,
-          });
-        }
+          if (ctx.editorActionSourceRoot && body.baseRevision !== editorSourceRevision(source)) {
+            await slides.publishSaved(server, slideId, source);
+            return json(res, 409, { error: 'The slide changed. Try again after it updates.' });
+          }
+          const plan = findInsertion(source, line, body.column);
+          if (!plan) {
+            return json(res, 422, {
+              error:
+                'could not find a JSX container around line ' +
+                `${line}. Try clicking a different element.`,
+            });
+          }
 
-        const id = newCommentId();
-        const ts = new Date().toISOString();
-        const payload: CommentPayload = {
-          note: body.text,
-          hint: body.hint,
-          rect: parseCommentRect(body.rect),
-          page: parseCommentPage(body.page),
-        };
-        const encoded = b64urlEncode(JSON.stringify(payload));
-        const marker = buildMarker(plan, id, ts, encoded);
+          const id = newCommentId();
+          const ts = new Date().toISOString();
+          const payload: CommentPayload = {
+            note: text,
+            hint: body.hint,
+            rect: parseCommentRect(body.rect),
+            page: parseCommentPage(body.page),
+          };
+          const encoded = b64urlEncode(JSON.stringify(payload));
+          const marker = buildMarker(plan, id, ts, encoded);
 
-        const next = source.slice(0, plan.offset) + marker + source.slice(plan.offset);
-        await fs.writeFile(file, next, 'utf8');
-        const markerLine = offsetToLine(next, plan.offset + 1);
-        return json(res, 200, { id, line: markerLine });
+          const next = source.slice(0, plan.offset) + marker + source.slice(plan.offset);
+          await fs.writeFile(file, next, 'utf8');
+          await slides.publishSaved(server, slideId, next);
+          const markerLine = offsetToLine(next, plan.offset + 1);
+          return json(res, 200, { id, line: markerLine });
+        });
       }
 
       if (method === 'PUT' && url.pathname.startsWith('/')) {
@@ -104,17 +111,21 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
         const id = url.pathname.slice(1);
         if (!/^c-[a-f0-9]+$/.test(id)) return json(res, 400, { error: 'invalid id' });
         const body = (await readBody(req)) as { slideId?: string; text?: string };
-        const file = resolveSlideEntryPath(ctx, body.slideId ?? '');
+        const { text, slideId = '' } = body;
+        const file = slides.entry(slideId);
         if (!file) return json(res, 400, { error: 'invalid slideId' });
-        if (!body.text || typeof body.text !== 'string') {
+        if (!text || typeof text !== 'string') {
           return json(res, 400, { error: 'missing text' });
         }
-        const source = await readSlideSource(file);
-        if (source === null) return json(res, 404, { error: 'slide not found' });
-        const next = updateMarkerNote(source, id, body.text);
-        if (next === null) return json(res, 404, { error: 'marker not found' });
-        await fs.writeFile(file, next, 'utf8');
-        return json(res, 200, { ok: true });
+        return await withFileLock(file, async () => {
+          const source = await readSlideSource(file);
+          if (source === null) return json(res, 404, { error: 'slide not found' });
+          const next = updateMarkerNote(source, id, text);
+          if (next === null) return json(res, 404, { error: 'marker not found' });
+          await fs.writeFile(file, next, 'utf8');
+          await slides.publishSaved(server, slideId, next);
+          return json(res, 200, { ok: true });
+        });
       }
 
       if (method === 'DELETE' && url.pathname.startsWith('/')) {
@@ -125,16 +136,19 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
         const id = url.pathname.slice(1);
         if (!/^c-[a-f0-9]+$/.test(id)) return json(res, 400, { error: 'invalid id' });
         const slideId = url.searchParams.get('slideId') ?? '';
-        const file = resolveSlideEntryPath(ctx, slideId);
+        const file = slides.entry(slideId);
         if (!file) return json(res, 400, { error: 'invalid slideId' });
 
-        const source = await readSlideSource(file);
-        if (source === null) return json(res, 404, { error: 'slide not found' });
+        return await withFileLock(file, async () => {
+          const source = await readSlideSource(file);
+          if (source === null) return json(res, 404, { error: 'slide not found' });
 
-        const next = removeMarker(source, id);
-        if (next === null) return json(res, 404, { error: 'marker not found' });
-        await fs.writeFile(file, next, 'utf8');
-        return json(res, 200, { ok: true });
+          const next = removeMarker(source, id);
+          if (next === null) return json(res, 404, { error: 'marker not found' });
+          await fs.writeFile(file, next, 'utf8');
+          await slides.publishSaved(server, slideId, next);
+          return json(res, 200, { ok: true });
+        });
       }
 
       next();

@@ -1,0 +1,118 @@
+import { expect, test } from '@playwright/test';
+import type { EditorActions } from '../../src/app/lib/editor-action-protocol.ts';
+import { editorCanvas, openSlide } from './helpers.ts';
+
+test('a save receipt advances the revision without replacing a newer preview', async ({ page }) => {
+  await page.goto('/');
+  const state = await page.evaluate(async () => {
+    const modulePath = '/lib/replay-editor-actions.ts';
+    const { acknowledgeEditorActions, installEditorActionReplay } = await import(modulePath);
+    installEditorActionReplay({ on() {}, off() {}, dispose() {} });
+    document.documentElement.setAttribute('data-open-slide-editor-client', 'author');
+    const anchor = document.createElement('div');
+    anchor.setAttribute('data-slide-edit-id', 'headline');
+    anchor.setAttribute('data-slide-edit-slide', 'example');
+    anchor.setAttribute('data-slide-edit-revision', 'original');
+    anchor.setAttribute('data-slide-editing', 'true');
+    anchor.style.color = 'green';
+    document.body.append(anchor);
+
+    const receipt: EditorActions = {
+      slideId: 'example',
+      editorClientId: 'author',
+      baseRevision: 'original',
+      revision: 'saved',
+      actions: [
+        { kind: 'set-style', target: 'headline', key: 'color', before: 'red', value: 'blue' },
+      ],
+    };
+    acknowledgeEditorActions(receipt);
+    return {
+      revision: anchor.getAttribute('data-slide-edit-visible-revision'),
+      color: anchor.style.color,
+    };
+  });
+  expect(state).toEqual({ revision: 'saved', color: 'green' });
+});
+
+test('retrying after a style reset applies the previously conflicted peer action', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const initial = await page.evaluate(async () => {
+    const modulePath = '/lib/replay-editor-actions.ts';
+    const { installEditorActionReplay } = await import(modulePath);
+    let receive!: (update: EditorActions) => void;
+    installEditorActionReplay({
+      on(_: string, callback: typeof receive) {
+        receive = callback;
+      },
+      off() {},
+      dispose() {},
+    });
+    const anchor = document.createElement('div');
+    anchor.id = 'peer-style-probe';
+    anchor.setAttribute('data-slide-edit-id', 'headline');
+    anchor.setAttribute('data-slide-edit-slide', 'example');
+    anchor.setAttribute('data-slide-edit-revision', 'original');
+    anchor.style.color = 'green';
+    document.body.append(anchor);
+    receive({
+      slideId: 'example',
+      baseRevision: 'original',
+      revision: 'saved',
+      actions: [
+        { kind: 'set-style', target: 'headline', key: 'color', before: 'red', value: 'blue' },
+      ],
+    });
+    return anchor.style.color;
+  });
+  expect(initial).toBe('green');
+  const anchor = page.locator('#peer-style-probe');
+  await anchor.evaluate((element) => {
+    element.style.color = 'red';
+  });
+  await expect(anchor).toHaveCSS('color', 'rgb(0, 0, 255)');
+  await expect(anchor).toHaveAttribute('data-slide-edit-visible-revision', 'saved');
+});
+
+test('replaying removal after a rebuilt source rejects the old coordinates', async ({ page }) => {
+  await openSlide(page, 'edit-target');
+  let writes = 0;
+  await page.route('**/__edit/batch', async (route) => {
+    writes++;
+    await route.fulfill({ status: 500, json: { error: 'unexpected stale write' } });
+  });
+  const headline = editorCanvas(page).getByText('Editable headline', { exact: true });
+  await headline.evaluate((element) =>
+    element.setAttribute('data-slide-edit-revision', 'original'),
+  );
+  await headline.click();
+  await page.keyboard.press('Backspace');
+  await expect(headline).toHaveAttribute('data-osd-removed');
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(headline).not.toHaveAttribute('data-osd-removed');
+  await headline.evaluate((element) => element.setAttribute('data-slide-edit-revision', 'rebuilt'));
+  await page.keyboard.press('ControlOrMeta+Shift+z');
+  await expect(headline).toHaveAttribute('data-osd-removed');
+
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.getByText(/The slide changed while these edits were pending/)).toBeVisible();
+  expect(writes).toBe(0);
+});
+
+test('bundled slide updates refresh the global asset list', async ({ page }) => {
+  await page.goto('/assets');
+  await expect(page.locator('label').getByText('Upload', { exact: true })).toBeVisible();
+  const request = page.waitForRequest(
+    (request) => new URL(request.url()).pathname === '/__assets/@global',
+  );
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      new CustomEvent('open-slide:bundled-slide-changed', {
+        detail: { slideIds: ['edit-target'] },
+      }),
+    );
+  });
+  expect((await request).method()).toBe('GET');
+});

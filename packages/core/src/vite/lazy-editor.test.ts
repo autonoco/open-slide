@@ -5,7 +5,8 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createServer, mergeConfig, type ViteDevServer } from 'vite';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { EditorActionRelay } from '../app/lib/editor-action-protocol.ts';
 import { createViteConfig } from './config.ts';
 import { editorSourceRevision } from './editor-actions.ts';
 
@@ -33,9 +34,10 @@ let authoring: string;
 let vite: ViteDevServer | undefined;
 let http: Server | undefined;
 let origin: string;
+const relay = vi.fn<EditorActionRelay>();
 
-async function writeFixture(directory: string): Promise<string> {
-  const folder = path.join(root, directory, slideId);
+async function writeFixture(directory: string, id = slideId): Promise<string> {
+  const folder = path.join(root, directory, id);
   await mkdir(folder, { recursive: true });
   const file = path.join(folder, 'index.tsx');
   await writeFile(file, initial, 'utf8');
@@ -52,6 +54,7 @@ function jsonRequest(route: string, body: object, method = 'POST'): Promise<Resp
 
 describe('lazy editor source and revisions', () => {
   beforeEach(async () => {
+    relay.mockReset().mockResolvedValue(undefined);
     root = await mkdtemp(path.join(tmpdir(), 'open-slide-lazy-editor-'));
     [compiled, authoring] = await Promise.all([
       writeFixture('compiled'),
@@ -59,10 +62,11 @@ describe('lazy editor source and revisions', () => {
     ]);
     const config = await createViteConfig({
       userCwd: root,
-      config: { slidesDir: 'compiled', agent: { enabled: false } },
+      config: { slidesDir: 'compiled' },
       mode: 'serve',
       editorActionBroadcasts: true,
       editorActionSourceDir: 'authoring',
+      editorActionRelay: relay,
     });
     vite = await createServer(
       mergeConfig(config, {
@@ -154,5 +158,127 @@ describe('lazy editor source and revisions', () => {
     const result = await readFile(authoring, 'utf8');
     expect(result).toContain("color: 'blue' }}>Intended target");
     expect(result).toContain('<p>Neighbor C</p>');
+  });
+
+  it('keeps page and comment changes in authoring source across direct opens', async () => {
+    const page = await jsonRequest('/__slides/example/pages/0/duplicate', {});
+    expect(page.status).toBe(200);
+    await page.json();
+    const withPage = await readFile(authoring, 'utf8');
+    expect(withPage).not.toBe(initial);
+    const comment = await jsonRequest('/__comments/add', {
+      line: 3,
+      column: 4,
+      text: 'A saved comment',
+      baseRevision: editorSourceRevision(withPage),
+    });
+    expect(comment.status).toBe(200);
+    const { id } = await comment.json();
+    await expect(
+      (await jsonRequest(`/__comments/${id}`, { text: 'Updated comment' }, 'PUT')).json(),
+    ).resolves.toEqual({ ok: true });
+    const saved = await readFile(authoring, 'utf8');
+    expect(saved).not.toBe(withPage);
+    const opened = await fetch(new URL('/s/example', origin), { headers: { accept: 'text/html' } });
+    await opened.text();
+    expect(await readFile(compiled, 'utf8')).toBe(saved);
+    const listed = await fetch(new URL('/__comments?slideId=example', origin));
+    await expect(listed.json()).resolves.toMatchObject({
+      comments: [{ id, note: 'Updated comment' }],
+    });
+  });
+
+  it('retires deleted authoring content before another slide uses the same ID', async () => {
+    const other = await Promise.all([
+      writeFixture('compiled', 'other'),
+      writeFixture('authoring', 'other'),
+    ]);
+    await writeFile(other[1], initial.replace('>Hello<', '>Replacement<'));
+    const deleted = await jsonRequest('/__slides/example', {}, 'DELETE');
+    expect(deleted.status).toBe(200);
+    await deleted.json();
+    await expect(readFile(authoring, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const duplicated = await jsonRequest('/__slides/other/duplicate', { newId: 'example' });
+    expect(duplicated.status).toBe(200);
+    await duplicated.json();
+    const opened = await fetch(new URL('/s/example', origin), { headers: { accept: 'text/html' } });
+    await opened.text();
+    expect(await readFile(authoring, 'utf8')).toContain('>Replacement<');
+    expect(await readFile(compiled, 'utf8')).toContain('>Replacement<');
+  });
+
+  it('keeps the agent from writing into the disposable tree in split-source mode', async () => {
+    const status = await fetch(new URL('/__agent/status', origin));
+    await expect(status.json()).resolves.toMatchObject({ enabled: false });
+    const turn = await jsonRequest('/__agent/turn', { text: 'Edit this slide' });
+    expect(turn.status).toBe(404);
+    await expect(turn.json()).resolves.toMatchObject({ error: 'agent panel disabled' });
+  });
+
+  it('reports a committed editor save and refreshes the build input when delivery fails', async () => {
+    relay.mockRejectedValueOnce(new Error('relay unavailable'));
+    const response = await jsonRequest('/__edit', {
+      baseRevision: editorSourceRevision(initial),
+      line: 3,
+      column: 4,
+      editorTarget: 'headline',
+      editorClientId: 'a'.repeat(32),
+      ops: [{ kind: 'set-text', value: 'Still saved' }],
+    });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ ok: true, changed: true });
+    const saved = await readFile(authoring, 'utf8');
+    expect(saved).toContain('Still saved');
+    expect(await readFile(compiled, 'utf8')).toBe(saved);
+  });
+
+  it('bounds a hung notes relay and lets another save acquire the same source lock', async () => {
+    let begin!: (signal: AbortSignal) => void;
+    const started = new Promise<AbortSignal>((resolve) => {
+      begin = resolve;
+    });
+    relay.mockImplementationOnce((_, signal) => {
+      begin(signal);
+      return new Promise(() => {});
+    });
+    const notes = jsonRequest('/__notes', { index: 0, text: 'Saved through timeout' }, 'PUT');
+    const signal = await started;
+    const next = jsonRequest('/__notes', { index: 1, text: 'Saved behind the first' }, 'PUT');
+    for (const response of await Promise.all([notes, next])) {
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({ ok: true, changed: true });
+    }
+    expect(signal.aborted).toBe(true);
+    const saved = await readFile(authoring, 'utf8');
+    expect(saved).toContain('Saved through timeout');
+    expect(saved).toContain('Saved behind the first');
+    expect(await readFile(compiled, 'utf8')).toContain('Saved through timeout');
+  });
+
+  it('publishes a mixed batch without sending a replay revision for an incomplete view', async () => {
+    const response = await jsonRequest('/__edit/batch', {
+      baseRevision: editorSourceRevision(initial),
+      edits: [
+        {
+          line: 3,
+          column: 4,
+          editorTarget: 'headline',
+          ops: [
+            { kind: 'set-style', key: 'color', value: 'gold' },
+            { kind: 'set-style', key: 'lineHeight', value: '2' },
+          ],
+        },
+      ],
+    });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      changed: true,
+      results: [{ ok: true }],
+    });
+    expect(relay).not.toHaveBeenCalled();
+    const saved = await readFile(authoring, 'utf8');
+    expect(saved).toContain('lineHeight:');
+    expect(await readFile(compiled, 'utf8')).toBe(saved);
   });
 });

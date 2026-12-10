@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { hasWorkerEditor } from '../hosted-editor';
+import { compiledEditorRevision } from './use-editor';
 
 export type CommentRect = { x: number; y: number; w: number; h: number };
 
@@ -49,7 +50,7 @@ export function useComments(slideId: string) {
       const res = await fetch('/__comments/add', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ slideId, ...input }),
+        body: JSON.stringify({ slideId, ...input, baseRevision: compiledEditorRevision() }),
       });
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string };

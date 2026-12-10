@@ -247,9 +247,12 @@ export function useAssets(slideId: string): UseAssetsResult {
         refresh().catch(() => {});
       }
     };
+    const bundledHandler = (event: Event) => slideHandler((event as CustomEvent<unknown>).detail);
+    window.addEventListener('open-slide:bundled-slide-changed', bundledHandler);
     import.meta.hot.on('open-slide:assets-changed', assetHandler);
     import.meta.hot.on('open-slide:slide-changed', slideHandler);
     return () => {
+      window.removeEventListener('open-slide:bundled-slide-changed', bundledHandler);
       import.meta.hot?.off('open-slide:assets-changed', assetHandler);
       import.meta.hot?.off('open-slide:slide-changed', slideHandler);
     };

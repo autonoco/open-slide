@@ -4,12 +4,13 @@ import * as t from '@babel/types';
 import type { Plugin, ViteDevServer } from 'vite';
 import type { EditorActionRelay, EditorActions } from '../app/lib/editor-action-protocol.ts';
 import { parseSource } from '../editing/babel-walk.ts';
-import { pageLayoutOfSource, resolveSlideEntry } from '../editing/slide-ops.ts';
+import { pageLayoutOfSource } from '../editing/slide-ops.ts';
 import { validateMutationRequest } from '../http/request-guard.ts';
 import { actionOrigin, broadcastEditorActions, editorSourceRevision } from './editor-actions.ts';
 import { withFileLock } from './file-lock.ts';
 import { hasRecentWrite, recordWrite } from './recent-writes.ts';
 import { json, readBody, readSlideSource } from './routes/context.ts';
+import { slideSource } from './slide-source.ts';
 
 type NotesBody = {
   slideId?: string;
@@ -164,7 +165,7 @@ export function saveNotes(
   index: number,
   text: string,
   layout?: string,
-  onWrite?: (before: string, after: string) => Promise<EditorActions>,
+  onWrite?: (before: string, after: string) => Promise<EditorActions | undefined>,
 ): Promise<SaveNotesResult> {
   return withFileLock(file, async () => {
     const source = await readSlideSource(file);
@@ -201,9 +202,9 @@ export type NotesPluginOptions = {
 };
 
 export function notesPlugin(opts: NotesPluginOptions): Plugin {
-  const slidesRoot = path.resolve(
-    opts.userCwd,
-    opts.editorActionSourceDir ?? opts.slidesDir ?? 'slides',
+  const source = slideSource(
+    path.resolve(opts.userCwd, opts.slidesDir ?? 'slides'),
+    opts.editorActionSourceDir && path.resolve(opts.userCwd, opts.editorActionSourceDir),
   );
 
   return {
@@ -222,7 +223,7 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
         if (url.pathname !== '/') return next();
         if (method === 'GET') {
           try {
-            const file = resolveSlideEntry(slidesRoot, url.searchParams.get('slideId') ?? '');
+            const file = source.entry(url.searchParams.get('slideId') ?? '');
             if (!file) return json(res, 400, { error: 'invalid slideId' });
             const layout = await readPageLayout(file);
             if (layout === null) return json(res, 404, { error: 'slide not found' });
@@ -238,7 +239,7 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
         try {
           const body = (await readBody(req)) as NotesBody;
           const slideId = body.slideId ?? '';
-          const file = resolveSlideEntry(slidesRoot, slideId);
+          const file = source.entry(slideId);
           if (!file) return json(res, 400, { error: 'invalid slideId' });
           if (typeof body.index !== 'number') return json(res, 400, { error: 'missing index' });
           if (typeof body.text !== 'string') return json(res, 400, { error: 'missing text' });
@@ -247,8 +248,8 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
           }
 
           const onWrite = opts.editorActionSourceDir
-            ? (before: string, after: string) =>
-                broadcastEditorActions(
+            ? async (before: string, after: string) => {
+                const receipt = await broadcastEditorActions(
                   server,
                   {
                     slideId,
@@ -260,7 +261,10 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
                     actions: [],
                   },
                   opts.editorActionRelay,
-                )
+                );
+                if (!receipt) await source.publishSaved(server, slideId, after);
+                return receipt;
+              }
             : undefined;
           const result = await saveNotes(file, body.index, body.text, body.layout, onWrite);
           if (!result.ok) {

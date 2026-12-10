@@ -1066,12 +1066,15 @@ export function InspectorProvider({
         const key = `${hit.line}:${hit.column}`;
         if (!pendingRef.current.get(key)?.removed) unique.set(key, hit);
       }
-      const removed = [...unique.values()];
+      const removed = [...unique.values()].map((target) => ({
+        ...target,
+        revision: compiledEditorRevision(target.anchor),
+      }));
       if (!removed.length) return;
       const reveal = removed.map(captureRevealTarget);
       const apply = (value: boolean) => {
         for (const target of removed)
-          setRemovedRaw(target.line, target.column, value, compiledEditorRevision(target.anchor));
+          setRemovedRaw(target.line, target.column, value, target.revision);
       };
       apply(true);
       setSelection([]);

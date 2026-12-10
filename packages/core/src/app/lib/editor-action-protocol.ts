@@ -40,4 +40,4 @@ export type EditorActions = {
   actions: EditorAction[];
 };
 
-export type EditorActionRelay = (update: EditorActions) => Promise<void>;
+export type EditorActionRelay = (update: EditorActions, signal: AbortSignal) => Promise<void>;
