@@ -371,7 +371,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
               }
               const deletionPending =
                 !manifest ||
-                Object.hasOwn(manifest.assignments, slideId) ||
+                source.retirementAssignmentKeys(slideId, manifest.assignments).length > 0 ||
                 (await pathExists(path.dirname(entry))) ||
                 (await pathExists(live));
               retirements.push({
@@ -398,11 +398,13 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (!revision || !/^[a-f0-9]{64}$/.test(revision)) {
           return json(res, 400, { error: 'missing retirement revision' });
         }
-        const slideId = retiredMatch[1];
-        const entry = source.entry(slideId);
-        if (!entry) return json(res, 400, { error: 'invalid slideId' });
-        return await lifecycle(() =>
-          withFileLock(entry, async () => {
+        const requestedId = retiredMatch[1];
+        return await lifecycle(async () => {
+          const slideId = await source.retiredSlideId(requestedId);
+          if (!slideId) return json(res, 409, { error: 'The retired slide has changed.' });
+          const entry = source.entry(slideId);
+          if (!entry) return json(res, 400, { error: 'invalid slideId' });
+          return withFileLock(entry, async () => {
             if (source.retiredRevision(slideId) !== revision) {
               return json(res, 409, { error: 'The retired slide has changed.' });
             }
@@ -415,15 +417,15 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
               });
             }
             const manifest = await readManifest(ctx.manifestPath);
-            if (Object.hasOwn(manifest.assignments, slideId)) {
+            if (source.retirementAssignmentKeys(slideId, manifest.assignments).length > 0) {
               return json(res, 409, {
                 error: 'Finish deleting the slide before cleaning up its files.',
               });
             }
             await source.removeRetired(slideId);
             return json(res, 200, { ok: true });
-          }),
-        );
+          });
+        });
       }
 
       const idMatch = url.pathname.match(/^\/([^/]+)$/);
@@ -479,60 +481,72 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (!requestCheck.ok) {
           return json(res, requestCheck.status, { error: requestCheck.error });
         }
-        const entry = source.entry(slideId);
-        if (!entry) return json(res, 400, { error: 'invalid slideId' });
-        return await lifecycle(() =>
-          withFileLock(entry, async () => {
+        return await lifecycle(async () => {
+          const deletionId = await source.deletionSlideId(slideId);
+          const entry = source.entry(deletionId);
+          if (!entry) return json(res, 400, { error: 'invalid slideId' });
+          const retirementIdentity =
+            deletionId === slideId ? {} : { retirementSlideId: deletionId };
+          return withFileLock(entry, async () => {
             let retirementRevision: string | undefined;
             if (publication && ctx.editorActionSourceRoot) {
               const retryRevision = url.searchParams.get('retirement');
               if (retryRevision !== null) {
-                const live = await pathExists(path.join(ctx.slidesRoot, slideId, 'index.tsx'));
-                if (live || source.retiredRevision(slideId) !== retryRevision) {
+                const live = await pathExists(path.join(ctx.slidesRoot, deletionId, 'index.tsx'));
+                if (live || source.retiredRevision(deletionId) !== retryRevision) {
                   return json(res, 409, { error: 'This slide has no pending deletion.' });
                 }
               }
               // Keep local assets recoverable until deletion of the authoring copy succeeds.
-              await source.retirePublished(slideId);
-              retirementRevision = source.retiredRevision(slideId);
-              if (!(await rmSlideDir(ctx.editorActionSourceRoot, slideId))) {
+              await source.retirePublished(deletionId);
+              retirementRevision = source.retiredRevision(deletionId);
+              if (!(await rmSlideDir(ctx.editorActionSourceRoot, deletionId))) {
                 return json(res, 503, {
                   error: 'The slide is offline, but its saved files remain. Retry deletion.',
                   retirementPending: true,
+                  ...retirementIdentity,
                   retirementRevision,
                 });
               }
-            } else if (!(await rmSlideDir(ctx.slidesRoot, slideId))) {
+            } else if (!(await rmSlideDir(ctx.slidesRoot, deletionId))) {
               return json(res, 404, { error: 'slide not found' });
             }
             try {
               const manifest = await readManifest(ctx.manifestPath);
-              delete manifest.assignments[slideId];
+              for (const id of source.retirementAssignmentKeys(deletionId, manifest.assignments)) {
+                delete manifest.assignments[id];
+              }
               await writeManifest(ctx.manifestPath, manifest);
             } catch (error) {
               if (!retirementRevision) throw error;
               server.config.logger.error(
-                `[open-slide] Could not clear the folder assignment for ${slideId}: ${String(error)}`,
+                `[open-slide] Could not clear the folder assignment for ${deletionId}: ${String(error)}`,
               );
               return json(res, 503, {
                 error: 'The slide is offline. Retry deletion to clear its folder assignment.',
                 retirementPending: true,
+                ...retirementIdentity,
                 retirementRevision,
               });
             }
             if (publication) {
               try {
-                await source.removeRetired(slideId);
+                await source.removeRetired(deletionId);
               } catch (error) {
                 server.config.logger.warn(
-                  `[open-slide] Could not remove retired files for ${slideId}: ${String(error)}`,
+                  `[open-slide] Could not remove retired files for ${deletionId}: ${String(error)}`,
                 );
-                return json(res, 200, { ok: true, cleanupPending: true, retirementRevision });
+                return json(res, 200, {
+                  ok: true,
+                  cleanupPending: true,
+                  ...retirementIdentity,
+                  retirementRevision,
+                });
               }
             }
             return json(res, 200, { ok: true });
-          }),
-        );
+          });
+        });
       }
 
       return next();

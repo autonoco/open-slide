@@ -86,13 +86,22 @@ export function registerFolderRoutes(server: ViteDevServer, ctx: ApiContext): vo
           if (folderId && !manifest.folders.some((f) => f.id === folderId)) {
             return json(res, 404, { error: 'folder not found' });
           }
-          if (folderId === null) {
-            delete manifest.assignments[slideId];
-          } else {
-            if (ctx.editorActionSourceRoot && (await slides.readPublished(slideId)) === null) {
+          let assignmentId = slideId;
+          if (ctx.editorActionSourceRoot) {
+            const published = await slides.publishedSlideId(slideId);
+            if (
+              folderId !== null &&
+              (!published || (await slides.readPublished(published)) === null)
+            ) {
               return json(res, 404, { error: 'slide not found' });
             }
-            manifest.assignments[slideId] = folderId;
+            assignmentId = published ?? slideId;
+            if (assignmentId !== slideId) delete manifest.assignments[slideId];
+          }
+          if (folderId === null) {
+            delete manifest.assignments[assignmentId];
+          } else {
+            manifest.assignments[assignmentId] = folderId;
           }
           await writeManifest(ctx.manifestPath, manifest);
           return json(res, 200, { ok: true });

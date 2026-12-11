@@ -22,11 +22,44 @@ function nextPublicationOrder(): number {
   return lastPublicationOrder;
 }
 
+async function existingDirectoryId(root: string, id: string) {
+  const instance = editorSlideInstance(root, id);
+  if (!instance) return undefined;
+  const entries = await fs.readdir(root);
+  if (entries.includes(id)) return id;
+  return entries.find(
+    (name) =>
+      name.toLowerCase() === id.toLowerCase() && editorSlideInstance(root, name) === instance,
+  );
+}
+
 export function slideSource(compiledRoot: string, authoringRoot?: string) {
   const entry = (slideId: string) => resolveSlideEntry(authoringRoot ?? compiledRoot, slideId);
   const retiredRoot = path.join(compiledRoot, '.open-slide-retired');
+  const publishedSlideId = (slideId: string) => existingDirectoryId(compiledRoot, slideId);
+  const retiredSlideId = (slideId: string) => existingDirectoryId(retiredRoot, slideId);
   const revision = (slideId: string, content: string) =>
     editorSourceRevision(content, editorSlideInstance(compiledRoot, slideId));
+
+  async function deletionSlideId(slideId: string) {
+    return (
+      (await publishedSlideId(slideId)) ??
+      (await retiredSlideId(slideId)) ??
+      (authoringRoot && (await existingDirectoryId(authoringRoot, slideId))) ??
+      slideId
+    );
+  }
+
+  function retirementAssignmentKeys(slideId: string, assignments: Record<string, string>) {
+    const instance = authoringRoot && editorSlideInstance(retiredRoot, slideId);
+    return Object.keys(assignments).filter(
+      (id) =>
+        id === slideId ||
+        (instance &&
+          id.toLowerCase() === slideId.toLowerCase() &&
+          editorSlideInstance(retiredRoot, id) === instance),
+    );
+  }
 
   async function readPublished(slideId: string) {
     const file = resolveSlideEntry(compiledRoot, slideId);
@@ -259,6 +292,10 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
   return {
     entry,
     revision,
+    publishedSlideId,
+    retiredSlideId,
+    deletionSlideId,
+    retirementAssignmentKeys,
     readPublished,
     retirePublished,
     hasRetired,

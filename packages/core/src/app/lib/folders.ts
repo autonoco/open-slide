@@ -176,12 +176,14 @@ async function deleteSlideReq(slideId: string, retirementRevision?: string) {
     error?: string;
     retirementPending?: boolean;
     cleanupPending?: boolean;
+    retirementSlideId?: string;
     retirementRevision?: string;
   };
+  const retiredId = result.retirementSlideId ?? slideId;
   if (res.status === 503 && result.retirementPending && result.retirementRevision) {
-    invalidateRetirementReads(slideId, result.retirementRevision);
+    invalidateRetirementReads(retiredId, result.retirementRevision);
     showRetirementNotice({
-      slideId,
+      slideId: retiredId,
       kind: 'deletion',
       retirementRevision: result.retirementRevision,
     });
@@ -193,9 +195,9 @@ async function deleteSlideReq(slideId: string, retirementRevision?: string) {
   }
   if (!res.ok) throw new Error(result.error ?? `DELETE ${path} ${res.status}`);
   if (result.cleanupPending && result.retirementRevision) {
-    invalidateRetirementReads(slideId, result.retirementRevision);
+    invalidateRetirementReads(retiredId, result.retirementRevision);
     showRetirementNotice({
-      slideId,
+      slideId: retiredId,
       kind: 'cleanup',
       retirementRevision: result.retirementRevision,
     });

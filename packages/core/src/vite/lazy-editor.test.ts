@@ -12,6 +12,7 @@ import { pageLayoutOfSource } from '../editing/slide-ops.ts';
 import { foldersManifestPath, readManifest, writeManifest } from '../files/folders.ts';
 import type { EditorRequestAuthorizer } from '../http/request-guard.ts';
 import { createViteConfig } from './config.ts';
+import * as editorActions from './editor-actions.ts';
 import { editorSlideInstance, editorSourceRevision } from './editor-actions.ts';
 import * as fileLocks from './file-lock.ts';
 import { makeContext } from './routes/context.ts';
@@ -1503,7 +1504,8 @@ describe('lazy editor source and revisions', () => {
     const write = fs.writeFile;
     const writes = vi.spyOn(fs, 'writeFile').mockImplementation(async (file, data, options) => {
       if (
-        file !== manifestPath ||
+        typeof file !== 'string' ||
+        !file.startsWith(`${manifestPath}.`) ||
         !String(data).includes('Updated folder') ||
         completedFolderWrite
       ) {
@@ -1549,7 +1551,72 @@ describe('lazy editor source and revisions', () => {
     }
   });
 
-  it('keeps a replacement retirement reserved until its folder assignment is cleared', async () => {
+  it('uses the actual slide ID for assignments and clears legacy aliases on retirement', async () => {
+    const slidesRoot = path.join(root, 'compiled');
+    const retiredRoot = path.join(slidesRoot, '.open-slide-retired');
+    const manifestPath = foldersManifestPath(slidesRoot);
+    const alias = slideId.toUpperCase();
+    const folder = {
+      id: 'f-00000001',
+      name: 'Folder',
+      icon: { type: 'color', value: '#aabbcc' },
+    } as const;
+    await writeManifest(manifestPath, { folders: [folder], assignments: {} });
+    const instance = editorSlideInstance;
+    const caseInsensitive = vi
+      .spyOn(editorActions, 'editorSlideInstance')
+      .mockImplementation((directory, id) =>
+        instance(
+          directory,
+          (directory === slidesRoot || directory === retiredRoot) && id === alias ? slideId : id,
+        ),
+      );
+    try {
+      const assign = await jsonRequest(
+        '/__folders/assign',
+        { slideId: alias, folderId: folder.id },
+        'PUT',
+      );
+      expect(assign.ok).toBe(true);
+      expect((await readManifest(manifestPath)).assignments).toEqual({ [slideId]: folder.id });
+      await writeManifest(manifestPath, {
+        folders: [folder],
+        assignments: { [slideId]: folder.id, [alias]: folder.id, other: folder.id },
+      });
+
+      const remove = fs.rm;
+      const failedCleanup = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+        if (file === path.join(retiredRoot, slideId)) throw new Error('retired files unavailable');
+        return remove(file, options);
+      });
+      let revision: string;
+      try {
+        const retired = await jsonRequest(`/__slides/${alias}`, {}, 'DELETE');
+        expect(retired.ok).toBe(true);
+        const body = await retired.json();
+        revision = body.retirementRevision;
+        expect(body).toEqual({
+          ok: true,
+          cleanupPending: true,
+          retirementRevision: retiredRevision(),
+          retirementSlideId: slideId,
+        });
+        expect((await readManifest(manifestPath)).assignments).toEqual({ other: folder.id });
+      } finally {
+        failedCleanup.mockRestore();
+      }
+      const cleanup = await jsonRequest(
+        `/__slides/${alias}/retired?revision=${revision}`,
+        {},
+        'DELETE',
+      );
+      expect(cleanup.ok).toBe(true);
+    } finally {
+      caseInsensitive.mockRestore();
+    }
+  });
+
+  it('keeps retirement recoverable after an interrupted folder manifest write', async () => {
     const retired = path.join(root, 'compiled', '.open-slide-retired', slideId);
     const remove = fs.rm;
     const spy = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
@@ -1581,8 +1648,10 @@ describe('lazy editor source and revisions', () => {
     const manifestWrite = vi
       .spyOn(fs, 'writeFile')
       .mockImplementation(async (file, data, options) => {
-        if (file === manifestPath)
-          throw Object.assign(new Error('manifest is read-only'), { code: 'EACCES' });
+        if (typeof file === 'string' && file.startsWith(`${manifestPath}.`)) {
+          await write(file, '{"folders":', options);
+          throw new Error('manifest write interrupted');
+        }
         await write(file, data, options);
       });
     try {
@@ -1594,6 +1663,7 @@ describe('lazy editor source and revisions', () => {
       });
       await expect(fs.stat(path.dirname(compiled))).rejects.toMatchObject({ code: 'ENOENT' });
       await expect(fs.stat(path.dirname(authoring))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect((await readManifest(manifestPath)).assignments).toEqual({ [slideId]: 'folder-a' });
     } finally {
       manifestWrite.mockRestore();
     }
