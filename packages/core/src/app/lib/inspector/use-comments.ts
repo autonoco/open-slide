@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
+import type { SlidePublicationResult } from '../editor-action-protocol';
 import { hasWorkerEditor } from '../hosted-editor';
+import { offerSlidePublication } from '../slide-publication';
 
 export type CommentRect = { x: number; y: number; w: number; h: number };
 
@@ -46,6 +48,18 @@ export function useComments(slideId: string) {
     }
   }, [slideId]);
 
+  const finishSave = useCallback(
+    async (res: Response, request: string) => {
+      const body = (await res.json().catch(() => ({}))) as SlidePublicationResult & {
+        error?: string;
+      };
+      if (!res.ok) throw new Error(body.error ?? `${request} → ${res.status}`);
+      offerSlidePublication(slideId, 'Comment changes saved. Publication is pending.', body);
+      await refetch();
+    },
+    [slideId, refetch],
+  );
+
   const add = useCallback(
     async (input: AddCommentInput) => {
       const res = await fetch('/__comments/add', {
@@ -53,13 +67,9 @@ export function useComments(slideId: string) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ slideId, ...input }),
       });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(body.error ?? `POST /__comments/add → ${res.status}`);
-      }
-      await refetch();
+      await finishSave(res, 'POST /__comments/add');
     },
-    [slideId, refetch],
+    [slideId, finishSave],
   );
 
   const update = useCallback(
@@ -69,13 +79,9 @@ export function useComments(slideId: string) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ slideId, text }),
       });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(body.error ?? `PUT /__comments/${id} → ${res.status}`);
-      }
-      await refetch();
+      await finishSave(res, `PUT /__comments/${id}`);
     },
-    [slideId, refetch],
+    [slideId, finishSave],
   );
 
   const remove = useCallback(
@@ -83,10 +89,9 @@ export function useComments(slideId: string) {
       const res = await fetch(`/__comments/${id}?slideId=${encodeURIComponent(slideId)}`, {
         method: 'DELETE',
       });
-      if (!res.ok) throw new Error(`DELETE /__comments/${id} → ${res.status}`);
-      await refetch();
+      await finishSave(res, `DELETE /__comments/${id}`);
     },
-    [slideId, refetch],
+    [slideId, finishSave],
   );
 
   useEffect(() => {

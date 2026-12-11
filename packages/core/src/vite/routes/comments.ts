@@ -119,9 +119,9 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
 
           const next = source.slice(0, plan.offset) + marker + source.slice(plan.offset);
           await fs.writeFile(file, next, 'utf8');
-          await slides.publishSaved(server, slideId, next);
+          const publication = await slides.publishForResponse(server, slideId, next);
           const markerLine = offsetToLine(next, plan.offset + 1);
-          return json(res, 200, { id, line: markerLine });
+          return json(res, 200, { id, line: markerLine, ...publication });
         });
       }
 
@@ -145,8 +145,8 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
           const next = updateMarkerNote(source, id, text);
           if (next === null) return json(res, 404, { error: 'marker not found' });
           await fs.writeFile(file, next, 'utf8');
-          await slides.publishSaved(server, slideId, next);
-          return json(res, 200, { ok: true });
+          const publication = await slides.publishForResponse(server, slideId, next);
+          return json(res, 200, { ok: true, ...publication });
         });
       }
 
@@ -168,8 +168,8 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
           const next = removeMarker(source, id);
           if (next === null) return json(res, 404, { error: 'marker not found' });
           await fs.writeFile(file, next, 'utf8');
-          await slides.publishSaved(server, slideId, next);
-          return json(res, 200, { ok: true });
+          const publication = await slides.publishForResponse(server, slideId, next);
+          return json(res, 200, { ok: true, ...publication });
         });
       }
 

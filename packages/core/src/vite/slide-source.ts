@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { type Logger, normalizePath, type ViteDevServer } from 'vite';
+import type { SlidePublicationResult } from '../app/lib/editor-action-protocol.ts';
 import { resolveSlideEntry, type SlideDirectoryPublication } from '../editing/slide-ops.ts';
+import { editorSourceRevision } from './editor-actions.ts';
 import { withFileLock } from './file-lock.ts';
 import { readSlideSource } from './routes/context.ts';
 
@@ -73,6 +75,15 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     }
   }
 
+  async function publishForResponse(
+    server: ViteDevServer,
+    slideId: string,
+    source: string,
+  ): Promise<SlidePublicationResult> {
+    if (await publishSaved(server, slideId, source)) return {};
+    return { published: false, publicationRevision: editorSourceRevision(source) };
+  }
+
   function publication(logger: Logger): SlideDirectoryPublication | undefined {
     if (!authoringRoot) return undefined;
     return {
@@ -122,6 +133,7 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     removeRetired,
     publish,
     publishSaved,
+    publishForResponse,
     publication,
   };
 }

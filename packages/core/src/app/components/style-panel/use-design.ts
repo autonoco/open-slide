@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DesignSystem } from '../../lib/design';
+import type { SlidePublicationResult } from '../../lib/editor-action-protocol';
 import { offerSlidePublication } from '../../lib/slide-publication';
 
 type FetchedState = {
@@ -63,19 +64,16 @@ export function useDesign(slideId: string): UseDesignReturn {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ patch }),
       });
-      const body = (await res.json()) as {
+      const body = (await res.json()) as SlidePublicationResult & {
         ok?: boolean;
         error?: string;
         design?: DesignSystem;
         created?: boolean;
-        published?: boolean;
       };
       if (!res.ok || !body.ok) {
         return { ok: false, error: body.error ?? `HTTP ${res.status}` };
       }
-      if (body.published === false) {
-        offerSlidePublication(id, 'Design saved. Publication is pending.');
-      }
+      offerSlidePublication(id, 'Design saved. Publication is pending.', body);
       if (body.design) {
         setState((s) => ({
           ...s,

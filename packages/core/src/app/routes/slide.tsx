@@ -108,6 +108,7 @@ import { SlideErrorBanner, SlideErrorScreen } from '../components/slide-error';
 import { isDeckWarmed, markDeckWarmed, SlidePreloadLayer } from '../components/slide-preload-layer';
 import { SlideTransitionLayer } from '../components/slide-transition-layer';
 import { type ThumbnailActions, ThumbnailRail } from '../components/thumbnail-rail';
+import type { SlidePublicationResult } from '../lib/editor-action-protocol';
 import { exportSlideAsHtml } from '../lib/export-html';
 import { exportSlideAsPdf, isSafari, type PdfExportProgress } from '../lib/export-pdf';
 import {
@@ -354,10 +355,11 @@ export function Slide() {
             const headers = new Headers(next.init.headers);
             if (visibleLayout) headers.set('x-open-slide-page-layout', visibleLayout);
             const res = await fetch(next.request, { ...next.init, headers });
-            const body = (await res.json().catch(() => ({ error: res.statusText }))) as {
+            const body = (await res
+              .json()
+              .catch(() => ({ error: res.statusText }))) as SlidePublicationResult & {
               error?: string;
               layout?: string;
-              published?: boolean;
             };
             if (!res.ok) {
               const message = body.error ?? `HTTP ${res.status}`;
@@ -366,7 +368,7 @@ export function Slide() {
             }
             if (routedRef.current === slideId) {
               if (body.published === false) {
-                offerSlidePublication(slideId, 'Page changes saved. Publication is pending.');
+                offerSlidePublication(slideId, 'Page changes saved. Publication is pending.', body);
               } else if (body.layout) {
                 setDeck((current) =>
                   current.pages === moved ? { ...current, layout: body.layout } : current,

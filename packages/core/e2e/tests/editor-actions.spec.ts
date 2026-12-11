@@ -250,15 +250,23 @@ test('a saved formatting edit offers publication retry without resaving the edit
   page,
 }) => {
   let saves = 0;
+  const revision = 'c'.repeat(64);
   await page.route('**/__edit/batch', async (route) => {
     saves++;
     await route.fulfill({
-      json: { ok: true, changed: true, results: [{ ok: true }], published: false },
+      json: {
+        ok: true,
+        changed: true,
+        results: [{ ok: true }],
+        published: false,
+        publicationRevision: revision,
+      },
     });
   });
-  await page.route('**/__slides/edit-target/publish', (route) =>
-    route.fulfill({ json: { ok: true } }),
-  );
+  await page.route('**/__slides/edit-target/publish', async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ revision });
+    await route.fulfill({ json: { ok: true } });
+  });
   await openSlide(page, 'edit-target');
   await editorCanvas(page).getByText('Editable headline', { exact: true }).click();
   const opacity = page.locator('aside[data-inspector-ui]').getByLabel('Opacity', { exact: true });
@@ -277,7 +285,14 @@ test('retrying publication leaves a pending formatting draft in the editor', asy
   let adds = 0;
   await page.route('**/__slides/edit-target/pages/0/add', async (route) => {
     adds++;
-    await route.fulfill({ json: { ok: true, published: false, layout: 'saved-page-layout' } });
+    await route.fulfill({
+      json: {
+        ok: true,
+        published: false,
+        layout: 'saved-page-layout',
+        publicationRevision: 'a'.repeat(64),
+      },
+    });
   });
   await page.route('**/__slides/edit-target/publish', (route) =>
     route.fulfill({ json: { ok: true } }),

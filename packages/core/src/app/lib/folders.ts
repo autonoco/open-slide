@@ -1,6 +1,7 @@
 import buildManifest from 'virtual:open-slide/folders';
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
+import type { SlidePublicationResult } from './editor-action-protocol';
 import type { Folder, FolderIcon, FoldersManifest } from './sdk';
 import { offerSlidePublication } from './slide-publication';
 
@@ -66,11 +67,10 @@ function asFolder(value: unknown): Folder {
 }
 
 async function patchSlideName(slideId: string, name: string): Promise<void> {
-  const reply = await requestJson<{ published?: boolean }>('PATCH', `/__slides/${slideId}`, {
+  const reply = await requestJson<SlidePublicationResult>('PATCH', `/__slides/${slideId}`, {
     name,
   });
-  if (reply.published === false)
-    offerSlidePublication(slideId, 'Title saved. Publication is pending.');
+  offerSlidePublication(slideId, 'Title saved. Publication is pending.', reply);
 }
 
 async function duplicateSlideReq(slideId: string, newId?: string): Promise<string> {

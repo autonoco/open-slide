@@ -402,12 +402,16 @@ export function designPlugin(opts: DesignPluginOptions): Plugin {
                 const written = applyDesignWrite(source, design);
                 if (!written.ok) return json(res, written.status, { error: written.error });
                 if (written.source !== source) await fs.writeFile(file, written.source, 'utf8');
-                const published = await slides.publishSaved(server, slideId, written.source);
+                const publication = await slides.publishForResponse(
+                  server,
+                  slideId,
+                  written.source,
+                );
                 return json(res, 200, {
                   ok: true,
                   design,
                   ...(reset ? {} : { created: written.created }),
-                  ...(published ? {} : { published: false }),
+                  ...publication,
                 });
               }),
             );

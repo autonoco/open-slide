@@ -3,11 +3,7 @@ import type { ViteDevServer } from 'vite';
 import type { EditorSaveDelivery } from '../../app/lib/editor-action-protocol.ts';
 import { applyEditBatch, type BatchEdit, type BatchEditResult } from '../../editing/batch-edit.ts';
 import { applyEdit, type EditOp } from '../../editing/edit-ops.ts';
-import {
-  applyRevertAsset,
-  hasAssetImport,
-  managedAssetImports,
-} from '../../editing/revert-asset.ts';
+import { applyRevertAsset, managedAssetImports } from '../../editing/revert-asset.ts';
 import { GLOBAL_SCOPE, resolveScopedAssetFile } from '../../files/assets.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
 import { matchManagedAssetImport, resolveManagedAssetImport } from '../asset-imports.ts';
@@ -75,6 +71,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     entry: sourceFile,
     readPublished,
     publishSaved,
+    publishForResponse,
   } = slideSource(ctx.slidesRoot, sourceRoot);
   const withEditorLock = <T>(file: string, action: () => Promise<T>) => {
     const edit = () => withFileLock(file, action);
@@ -137,7 +134,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
       const receipt = await broadcastEditorActions(server, message, ctx.editorActionRelay);
       if (receipt) return receipt.editorClientId ? { editorActions: receipt } : {};
     }
-    return (await publishSaved(server, slideId, updated)) ? {} : { published: false };
+    return publishForResponse(server, slideId, updated);
   }
 
   function staleSource(source: string, revision?: string): boolean {
@@ -246,9 +243,15 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
               error: 'The served slide is unavailable. Reopen it before retrying.',
             });
           }
+          const servedRevert = served === source ? result : applyRevertAsset(served, matches);
+          if (!servedRevert.ok) {
+            return json(res, servedRevert.status, {
+              error: 'Publish the manual asset changes on this slide before deleting the file.',
+            });
+          }
           if (changed) await fs.writeFile(file, result.source, 'utf8');
-          if (changed || hasAssetImport(served, matches)) {
-            if (!(await publishSaved(server, slideId, result.source))) {
+          if (sourceRoot && servedRevert.source !== served) {
+            if (!(await publishSaved(server, slideId, servedRevert.source))) {
               return json(res, 503, {
                 error:
                   'The asset revert is saved but could not be published. Retry before deleting the file.',
@@ -327,8 +330,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           const missing = await missingNewAsset(slideId, source, to);
           if (missing) return json(res, 409, { error: missing });
           await fs.writeFile(file, to, 'utf8');
-          const published = await publishSaved(server, slideId, to);
-          return json(res, 200, { ok: true, ...(published ? {} : { published: false }) });
+          return json(res, 200, { ok: true, ...(await publishForResponse(server, slideId, to)) });
         });
       }
 

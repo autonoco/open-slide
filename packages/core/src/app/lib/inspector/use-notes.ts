@@ -140,8 +140,7 @@ async function sendNotes(target: Target, text: string): Promise<WriteResult> {
       if (layouts.get(slot.slideId) === layout) layouts.set(slot.slideId, body.layout);
     }
     if (!res.ok) throw new Error(body.error ?? `PUT /__notes → ${res.status}`);
-    if (body.published === false)
-      offerSlidePublication(slot.slideId, 'Notes saved. Publication is pending.');
+    offerSlidePublication(slot.slideId, 'Notes saved. Publication is pending.', body);
     sessionCache.set(key, text);
     for (const left of detached) {
       if (!sameTarget(left, slot) || left.seq > startSeq) continue;

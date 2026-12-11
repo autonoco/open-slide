@@ -263,9 +263,7 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
                   opts.editorActionRelay,
                 );
                 if (receipt) return receipt.editorClientId ? { editorActions: receipt } : {};
-                return (await source.publishSaved(server, slideId, after))
-                  ? {}
-                  : { published: false };
+                return source.publishForResponse(server, slideId, after);
               }
             : undefined;
           const result = await saveNotes(file, body.index, body.text, body.layout, onWrite);

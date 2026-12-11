@@ -628,6 +628,58 @@ describe('lazy editor source and revisions', () => {
     expect(await readFile(path.join(assetDir, 'shared.png'), 'utf8')).toBe('image');
   });
 
+  it('reverts only the visible asset use while preserving unrelated pending content', async () => {
+    const other = await writeFixture('compiled', 'other');
+    const importing = [
+      "import photo from '@assets/shared.png';",
+      "export const notes = ['Published note'];",
+      'export default [() => <div><h1>Published title</h1><img src={photo} /></div>];',
+    ].join('\n');
+    const pending = importing
+      .replace('Published note', 'Pending note')
+      .replace('Published title', 'Pending title');
+    const assetPath = '@assets/shared.png';
+    const assetDir = path.join(root, 'assets');
+    await mkdir(assetDir);
+    await writeFile(path.join(assetDir, 'shared.png'), 'image');
+    await writeFile(compiled, importing);
+    await writeFile(other, importing);
+    await writeFile(authoring, pending);
+
+    expect((await jsonRequest('/__edit/revert-asset', { assetPath })).ok).toBe(true);
+    const published = await readFile(compiled, 'utf8');
+    expect(published).toContain('<ImagePlaceholder');
+    expect(published).toContain('Published note');
+    expect(published).toContain('Published title');
+    expect(published).not.toContain('Pending');
+    const saved = await readFile(authoring, 'utf8');
+    expect(saved).toContain('<ImagePlaceholder');
+    expect(saved).toContain('Pending note');
+    expect(saved).toContain('Pending title');
+    const asset = new URL('/__assets/@global/shared.png', origin);
+    expect((await fetch(asset, { method: 'DELETE' })).status).toBe(409);
+    expect(await readFile(other, 'utf8')).toBe(importing);
+    expect(await readFile(path.join(assetDir, 'shared.png'), 'utf8')).toBe('image');
+  });
+
+  it('reports a served-only manual asset use without modifying the saved copy', async () => {
+    const assetDir = path.join(root, 'assets');
+    await mkdir(assetDir);
+    await writeFile(path.join(assetDir, 'icon.svg'), '<svg/>');
+    const source = "import Icon from '@assets/icon.svg';\nexport default [() => <Icon />];";
+    await writeFile(compiled, source);
+    const asset = new URL('/__assets/@global/icon.svg/usages', origin);
+    const listed = await fetch(asset);
+    await expect(listed.json()).resolves.toEqual({
+      usages: [{ slideId, count: 0, manual: true }],
+      totalCount: 0,
+    });
+    const revert = await jsonRequest('/__edit/revert-asset', { assetPath: '@assets/icon.svg' });
+    expect(revert.status).toBe(422);
+    expect(await readFile(authoring, 'utf8')).toBe(initial);
+    expect(await readFile(compiled, 'utf8')).toBe(source);
+  });
+
   it('protects an asset imported through an equivalent module path', async () => {
     const dir = path.join(path.dirname(compiled), 'assets');
     await mkdir(dir, { recursive: true });
@@ -879,11 +931,74 @@ describe('lazy editor source and revisions', () => {
     } finally {
       spy.mockRestore();
     }
-    expect((await jsonRequest('/__slides/example/publish', {})).ok).toBe(true);
+    const saved = await readFile(authoring, 'utf8');
+    expect(
+      (await jsonRequest('/__slides/example/publish', { revision: editorSourceRevision(saved) }))
+        .ok,
+    ).toBe(true);
     const published = await readFile(compiled, 'utf8');
     expect(published).toContain('Saved title');
     expect(published).toContain('const design: DesignSystem');
     expect(published).toBe(await readFile(authoring, 'utf8'));
+  });
+
+  it('rejects a publication retry from a deck whose ID has been reused', async () => {
+    await Promise.all([writeFixture('compiled', 'other'), writeFixture('authoring', 'other')]);
+    const old = initial.replace('Hello', 'Old title');
+    await writeFile(authoring, old);
+    expect((await jsonRequest('/__slides/example', {}, 'DELETE')).ok).toBe(true);
+    expect((await jsonRequest('/__slides/other/duplicate', { newId: 'example' })).ok).toBe(true);
+    const replacement = await readFile(compiled, 'utf8');
+    await writeFile(authoring, replacement.replace('Hello', 'Unpublished replacement'));
+    const retry = await jsonRequest('/__slides/example/publish', {
+      revision: editorSourceRevision(old),
+    });
+    expect(retry.status).toBe(409);
+    expect(await readFile(compiled, 'utf8')).toBe(replacement);
+  });
+
+  it('returns the saved revision when comment changes cannot be published', async () => {
+    const rename = fs.rename;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === compiled) throw new Error('compiled entry unavailable');
+      return rename(from, to);
+    });
+    try {
+      const assertPending = async (res: Response) => {
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body).toMatchObject({
+          published: false,
+          publicationRevision: editorSourceRevision(await readFile(authoring, 'utf8')),
+        });
+        expect(await readFile(compiled, 'utf8')).toBe(initial);
+        return body;
+      };
+      const add = await assertPending(
+        await jsonRequest('/__comments/add', {
+          line: 3,
+          column: 4,
+          text: 'Original comment',
+          baseRevision: editorSourceRevision(initial),
+        }),
+      );
+      await assertPending(
+        await jsonRequest(`/__comments/${add.id}`, { text: 'Updated comment' }, 'PUT'),
+      );
+      const comments = await fetch(new URL('/__comments?slideId=example', origin));
+      await expect(comments.json()).resolves.toMatchObject({
+        comments: [{ note: 'Updated comment' }],
+      });
+      await assertPending(await jsonRequest(`/__comments/${add.id}?slideId=example`, {}, 'DELETE'));
+    } finally {
+      spy.mockRestore();
+    }
+    const saved = await readFile(authoring, 'utf8');
+    expect(
+      (await jsonRequest('/__slides/example/publish', { revision: editorSourceRevision(saved) }))
+        .ok,
+    ).toBe(true);
+    expect(await readFile(compiled, 'utf8')).toBe(saved);
   });
 
   it('publishes qualifying direct opens only beneath the configured base path', async () => {
@@ -1014,13 +1129,18 @@ describe('lazy editor source and revisions', () => {
           ok: true,
           changed: true,
           published: false,
+          publicationRevision: editorSourceRevision(await readFile(authoring, 'utf8')),
         });
         expect(await readFile(authoring, 'utf8')).toContain('Saved pending publication');
         expect(await readFile(compiled, 'utf8')).toBe(initial);
       } finally {
         spy.mockRestore();
       }
-      expect((await jsonRequest('/__slides/example/publish', {})).ok).toBe(true);
+      const saved = await readFile(authoring, 'utf8');
+      expect(
+        (await jsonRequest('/__slides/example/publish', { revision: editorSourceRevision(saved) }))
+          .ok,
+      ).toBe(true);
       expect(await readFile(compiled, 'utf8')).toBe(await readFile(authoring, 'utf8'));
     },
   );

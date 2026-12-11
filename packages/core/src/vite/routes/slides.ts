@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { ViteDevServer } from 'vite';
+import type { SlidePublicationResult } from '../../app/lib/editor-action-protocol.ts';
 import { addPageInSource, duplicatePageInSource } from '../../editing/page-ops.ts';
 import {
   createBlankSlideDir,
@@ -21,6 +22,7 @@ import {
 } from '../../editing/slide-ops.ts';
 import { readManifest, writeManifest } from '../../files/folders.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
+import { editorSourceRevision } from '../editor-actions.ts';
 import { withFileLock } from '../file-lock.ts';
 import { invalidateSlidesModule } from '../open-slide-plugin.ts';
 import { recordWrite } from '../recent-writes.ts';
@@ -38,13 +40,13 @@ import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
 
 type DuplicateSlideBody = { newId?: unknown };
 type SourceEdit = { ok: true; source: string } | { ok: false; status: number; error: string };
-type SavedSourceEdit = Extract<SourceEdit, { ok: true }> & { published: boolean };
+type SavedSourceEdit = Extract<SourceEdit, { ok: true }> & { publication: SlidePublicationResult };
 
 // Shares the notes lock so a notes save can't land between this read and write.
 function editSlideSource(
   entry: string,
   edit: (source: string) => SourceEdit,
-  publish: (source: string) => Promise<boolean>,
+  publish: (source: string) => Promise<SlidePublicationResult>,
   validate?: (source: string) => Promise<string | undefined>,
 ): Promise<SavedSourceEdit | Extract<SourceEdit, { ok: false }>> {
   return withFileLock(entry, async () => {
@@ -59,7 +61,7 @@ function editSlideSource(
     const result = edit(source);
     if (!result.ok) return result;
     if (result.source !== source) await fs.writeFile(entry, result.source, 'utf8');
-    return { ...result, published: await publish(result.source) };
+    return { ...result, publication: await publish(result.source) };
   });
 }
 type SlidePatchBody = { name?: unknown };
@@ -80,7 +82,7 @@ function alignPageExports(
 export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): void {
   const source = slideSource(ctx.slidesRoot, ctx.editorActionSourceRoot);
   const publish = (slideId: string) => (content: string) =>
-    source.publishSaved(server, slideId, content);
+    source.publishForResponse(server, slideId, content);
   const lifecycle = <T>(action: () => Promise<T>) => withSlideLifecycleLock(ctx.slidesRoot, action);
 
   const publication = source.publication(server.config.logger);
@@ -174,7 +176,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           slideId,
           order,
           layout: pageLayoutOfSource(result.source),
-          ...(result.published ? {} : { published: false }),
+          ...result.publication,
         });
       }
 
@@ -243,7 +245,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           slideId,
           index: pageIndex,
           layout: pageLayoutOfSource(result.source),
-          ...(result.published ? {} : { published: false }),
+          ...result.publication,
         });
       }
 
@@ -293,8 +295,13 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
 
       const publishMatch = url.pathname.match(/^\/([a-z0-9_-]+)\/publish$/i);
       if (publishMatch && method === 'POST' && publication) {
-        const requestCheck = validateMutationRequest(req);
+        const requestCheck = validateMutationRequest(req, { requireJsonBody: true });
         if (!requestCheck.ok) return json(res, requestCheck.status, { error: requestCheck.error });
+        const body = (await readBody(req)) as { revision?: unknown } | null;
+        if (typeof body?.revision !== 'string' || !/^[a-f0-9]{64}$/.test(body.revision)) {
+          return json(res, 400, { error: 'missing publication revision' });
+        }
+        const revision = body.revision;
         const slideId = publishMatch[1];
         const entry = source.entry(slideId);
         if (!entry) return json(res, 400, { error: 'invalid slideId' });
@@ -302,6 +309,9 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           withFileLock(entry, async () => {
             const saved = await readSlideSource(entry);
             if (saved === null) return json(res, 404, { error: 'slide not found' });
+            if (revision !== editorSourceRevision(saved)) {
+              return json(res, 409, { error: 'The saved slide revision has changed.' });
+            }
             if (!(await source.publishSaved(server, slideId, saved))) {
               return json(res, 503, { error: 'The saved slide could not be published.' });
             }
@@ -371,12 +381,12 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         // The TSX edit lands through Vite's normal HMR pipeline, but the
         // React state holding `slide.meta` in the editor won't re-fetch on
         // its own — tell every client to refresh so the new title shows up.
-        if (result.published) server.ws.send({ type: 'full-reload' });
+        if (result.publication.published !== false) server.ws.send({ type: 'full-reload' });
         return json(res, 200, {
           ok: true,
           slideId,
           name,
-          ...(result.published ? {} : { published: false }),
+          ...result.publication,
         });
       }
 

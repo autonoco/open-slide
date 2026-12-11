@@ -104,36 +104,29 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         }
         const file = resolveScopedAssetFile(ctx.slidesRoot, ctx.globalAssetsRoot, scope, filename);
         if (!file) return json(res, 400, { error: 'invalid path' });
-        const usages: Array<{ slideId: string; count: number; manual?: true }> = [];
-        let totalCount = 0;
+        const bySlide = new Map<string, { slideId: string; count: number; manual?: true }>();
         const authoringIds = new Set<string>();
-        const reportedIds = new Set<string>();
         for await (const { slideId, source } of sources(scope)) {
           authoringIds.add(slideId);
           const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
           if (!hasAssetImport(source, matches)) continue;
-          reportedIds.add(slideId);
           const count = findAssetUsages(source, matches);
-          if (applyRevertAsset(source, matches).ok) {
-            usages.push({ slideId, count });
-          } else {
-            usages.push({ slideId, count, manual: true });
-          }
-          totalCount += count;
+          const manual = !applyRevertAsset(source, matches).ok;
+          bySlide.set(slideId, { slideId, count, ...(manual ? { manual: true } : {}) });
         }
         if (ctx.editorActionSourceRoot) {
           for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
             const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
-            if (reportedIds.has(slideId) || !hasAssetImport(source, matches)) continue;
-            const count = findAssetUsages(source, matches);
-            usages.push({
-              slideId,
-              count,
-              ...(authoringIds.has(slideId) ? {} : { manual: true }),
-            });
-            totalCount += count;
+            if (!hasAssetImport(source, matches)) continue;
+            const saved = bySlide.get(slideId);
+            const count = Math.max(saved?.count ?? 0, findAssetUsages(source, matches));
+            const manual =
+              saved?.manual || !authoringIds.has(slideId) || !applyRevertAsset(source, matches).ok;
+            bySlide.set(slideId, { slideId, count, ...(manual ? { manual: true } : {}) });
           }
         }
+        const usages = [...bySlide.values()];
+        const totalCount = usages.reduce((total, { count }) => total + count, 0);
         return json(res, 200, { usages, totalCount });
       }
 

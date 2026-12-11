@@ -141,8 +141,7 @@ export function useEditor(slideId: string) {
         throw new NoOpEditError();
       }
       acknowledgeEditorActions(body.editorActions);
-      if (body.published === false)
-        offerSlidePublication(slideId, 'Edits saved. Publication is pending.');
+      offerSlidePublication(slideId, 'Edits saved. Publication is pending.', body);
     },
     [slideId],
   );
@@ -178,8 +177,7 @@ export function useEditor(slideId: string) {
         throw new Error(body.error ?? `POST /__edit/batch → ${res.status}`);
       }
       acknowledgeEditorActions(body.editorActions);
-      if (body.published === false)
-        offerSlidePublication(slideId, 'Edits saved. Publication is pending.');
+      offerSlidePublication(slideId, 'Edits saved. Publication is pending.', body);
       return {
         results: body.results ?? [],
         undoToken: body.undoToken,
@@ -204,8 +202,7 @@ export function useEditor(slideId: string) {
       });
       if (res.ok) {
         const body = (await res.json().catch(() => ({}))) as EditorSaveDelivery;
-        if (body.published === false)
-          offerSlidePublication(slideId, 'Edits saved. Publication is pending.');
+        offerSlidePublication(slideId, 'Edits saved. Publication is pending.', body);
         return;
       }
       const body = (await res.json().catch(() => ({}))) as { error?: string };
