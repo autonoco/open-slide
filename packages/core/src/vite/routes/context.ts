@@ -35,7 +35,7 @@ export type ApiPluginOptions = {
 
 export function canonicalDirectory(directory: string): string {
   try {
-    return realpathSync(directory);
+    return realpathSync.native(directory);
   } catch (error) {
     const parent = path.dirname(directory);
     if (
@@ -54,6 +54,23 @@ function containsDirectory(parent: string, child: string): boolean {
   return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
+export function requireSeparateEditorDirectory(
+  editorSourceRoot: string,
+  publicRoot: string,
+  label: string,
+): void {
+  const authoring = canonicalDirectory(editorSourceRoot);
+  const published = canonicalDirectory(publicRoot);
+  if (
+    containsDirectory(editorSourceRoot, publicRoot) ||
+    containsDirectory(publicRoot, editorSourceRoot) ||
+    containsDirectory(authoring, published) ||
+    containsDirectory(published, authoring)
+  ) {
+    throw new Error(`Lazy editor source and ${label} must use non-overlapping directories.`);
+  }
+}
+
 export function makeContext(opts: ApiPluginOptions): ApiContext {
   const userCwd = opts.userCwd;
   const slidesDir = opts.slidesDir ?? 'slides';
@@ -65,16 +82,8 @@ export function makeContext(opts: ApiPluginOptions): ApiContext {
     ? path.resolve(userCwd, opts.editorActionSourceDir)
     : undefined;
   if (editorActionSourceRoot) {
-    const authoring = canonicalDirectory(editorActionSourceRoot);
-    const compiled = canonicalDirectory(slidesRoot);
-    if (
-      containsDirectory(editorActionSourceRoot, slidesRoot) ||
-      containsDirectory(slidesRoot, editorActionSourceRoot) ||
-      containsDirectory(authoring, compiled) ||
-      containsDirectory(compiled, authoring)
-    ) {
-      throw new Error('Lazy editor source and Vite output must use non-overlapping directories.');
-    }
+    requireSeparateEditorDirectory(editorActionSourceRoot, slidesRoot, 'Vite output');
+    requireSeparateEditorDirectory(editorActionSourceRoot, globalAssetsRoot, 'public assets');
   }
   return {
     userCwd,

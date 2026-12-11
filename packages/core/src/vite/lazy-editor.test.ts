@@ -171,6 +171,44 @@ describe('lazy editor source and revisions', () => {
     ).toHaveProperty('editorActionSourceRoot', path.join(root, 'compiled-authoring'));
   });
 
+  it('requires public assets and themes to use directories separate from lazy editor source', async () => {
+    const config = {
+      userCwd: root,
+      coreVersion: 'test',
+      agentEnabled: false,
+      slidesDir: 'compiled',
+      editorActionSourceDir: 'authoring',
+    };
+    await symlink(path.dirname(authoring), path.join(root, 'public-alias'), 'dir');
+    for (const assetsDir of ['authoring', 'authoring/example', '.', 'public-alias']) {
+      expect(() => makeContext({ ...config, assetsDir })).toThrow(
+        'Lazy editor source and public assets must use non-overlapping directories.',
+      );
+    }
+    expect(makeContext({ ...config, assetsDir: 'assets' }).globalAssetsRoot).toBe(
+      path.join(root, 'assets'),
+    );
+    const casedAlias = path.join(root, 'AUTHORING');
+    const aliasesSameDirectory = await fs.stat(casedAlias).then(
+      () => true,
+      () => false,
+    );
+    if (aliasesSameDirectory) {
+      expect(() => makeContext({ ...config, assetsDir: casedAlias })).toThrow(
+        'Lazy editor source and public assets must use non-overlapping directories.',
+      );
+    }
+    await expect(
+      createViteConfig({
+        userCwd: root,
+        config: { slidesDir: 'compiled', themesDir: 'public-alias' },
+        mode: 'serve',
+        editorActionBroadcasts: true,
+        editorActionSourceDir: 'authoring',
+      }),
+    ).rejects.toThrow('Lazy editor source and public themes must use non-overlapping directories.');
+  });
+
   it('only publishes on a qualifying document open by an authorized editor', async () => {
     const saved = await jsonRequest(
       '/__notes',
@@ -1758,65 +1796,78 @@ describe('lazy editor source and revisions', () => {
       (alias: string) => jsonRequest(`/__comments/c-abc?slideId=${alias}`, {}, 'DELETE'),
     ],
     ['design', (alias: string) => jsonRequest(`/__design?slideId=${alias}`, { patch: {} }, 'PUT')],
-  ] as const)('refuses queued %s writes to a replacement under the same ID', async (_, save) => {
-    const slidesRoot = path.join(root, 'compiled');
-    const alias = slideId.toUpperCase();
-    const instance = editorSlideInstance;
-    const aliasLookup = vi
-      .spyOn(editorActions, 'editorSlideInstance')
-      .mockImplementation((dir, id) =>
-        instance(dir, dir === slidesRoot && id === alias ? slideId : id),
-      );
-    let markQueued!: () => void;
-    const queued = new Promise<void>((resolve) => {
-      markQueued = resolve;
-    });
-    let didQueue = false;
-    let release!: () => void;
-    const released = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const originalLock = fileLocks.withFileLock;
-    const locks = vi.spyOn(fileLocks, 'withFileLock').mockImplementation((file, task) => {
-      const result = originalLock(file, task);
-      if (file === slidesRoot) {
-        didQueue = true;
-        markQueued();
+    ['split-source deletion', (alias: string) => jsonRequest(`/__slides/${alias}`, {}, 'DELETE')],
+    [
+      'single-root deletion',
+      (alias: string) => jsonRequest(`/__slides/${alias}`, {}, 'DELETE'),
+      true,
+    ],
+  ] as const)(
+    'refuses queued %s writes to a replacement under the same ID',
+    async (_, save, singleRoot: boolean = false) => {
+      if (singleRoot) {
+        await stopVite();
+        await startVite();
       }
-      return result;
-    });
-    const replacement = initial.replace('Hello', 'Replacement');
-    const switched = originalLock(slidesRoot, async () => {
-      await released;
-      if (!didQueue) return;
-      await fs.rename(path.dirname(compiled), path.join(slidesRoot, '.old-slide'));
-      await writeFixture('compiled');
-      await writeFile(compiled, replacement);
-      await writeFile(authoring, replacement);
-    });
-    const pending = save(alias);
-    try {
-      const first = await Promise.race([
-        queued.then(() => 'queued'),
-        pending.then((res) => res.status),
-      ]);
-      expect(first).toBe('queued');
-      release();
-      const response = await pending;
-      await switched;
-      expect(response.status).toBe(409);
-      await expect(response.json()).resolves.toEqual({
-        error: expect.stringContaining('The slide was replaced.'),
+      const slidesRoot = path.join(root, 'compiled');
+      const alias = slideId.toUpperCase();
+      const instance = editorSlideInstance;
+      const aliasLookup = vi
+        .spyOn(editorActions, 'editorSlideInstance')
+        .mockImplementation((dir, id) =>
+          instance(dir, dir === slidesRoot && id === alias ? slideId : id),
+        );
+      let markQueued!: () => void;
+      const queued = new Promise<void>((resolve) => {
+        markQueued = resolve;
       });
-      expect(await readFile(authoring, 'utf8')).toBe(replacement);
-      expect(await readFile(compiled, 'utf8')).toBe(replacement);
-    } finally {
-      release();
-      await Promise.allSettled([switched, pending]);
-      locks.mockRestore();
-      aliasLookup.mockRestore();
-    }
-  });
+      let didQueue = false;
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const originalLock = fileLocks.withFileLock;
+      const locks = vi.spyOn(fileLocks, 'withFileLock').mockImplementation((file, task) => {
+        const result = originalLock(file, task);
+        if (file === slidesRoot) {
+          didQueue = true;
+          markQueued();
+        }
+        return result;
+      });
+      const replacement = initial.replace('Hello', 'Replacement');
+      const switched = originalLock(slidesRoot, async () => {
+        await released;
+        if (!didQueue) return;
+        await fs.rename(path.dirname(compiled), path.join(slidesRoot, '.old-slide'));
+        await writeFixture('compiled');
+        await writeFile(compiled, replacement);
+        await writeFile(authoring, replacement);
+      });
+      const pending = save(alias);
+      try {
+        const first = await Promise.race([
+          queued.then(() => 'queued'),
+          pending.then((res) => res.status),
+        ]);
+        expect(first).toBe('queued');
+        release();
+        const response = await pending;
+        await switched;
+        expect(response.status).toBe(409);
+        await expect(response.json()).resolves.toEqual({
+          error: expect.stringContaining('The slide was replaced.'),
+        });
+        expect(await readFile(authoring, 'utf8')).toBe(replacement);
+        expect(await readFile(compiled, 'utf8')).toBe(replacement);
+      } finally {
+        release();
+        await Promise.allSettled([switched, pending]);
+        locks.mockRestore();
+        aliasLookup.mockRestore();
+      }
+    },
+  );
 
   it('applies a page operation and notes from alternate spellings to the same source', async () => {
     const slidesRoot = path.join(root, 'compiled');
@@ -1941,6 +1992,35 @@ describe('lazy editor source and revisions', () => {
     await opened.text();
     expect(await readFile(authoring, 'utf8')).toContain('>Replacement<');
     expect(await readFile(compiled, 'utf8')).toContain('>Replacement<');
+  });
+
+  it('rejects a retirement retry sent to a single-root server', async () => {
+    const remove = fs.rm;
+    const retained = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+      if (file === path.dirname(authoring)) throw new Error('authoring directory unavailable');
+      return remove(file, options);
+    });
+    let revision: string;
+    try {
+      const deletion = await jsonRequest('/__slides/example', {}, 'DELETE');
+      expect(deletion.status).toBe(503);
+      revision = retiredRevision();
+      await expect(deletion.json()).resolves.toMatchObject({ retirementRevision: revision });
+    } finally {
+      retained.mockRestore();
+    }
+    await stopVite();
+    await writeFixture('compiled');
+    const manifestPath = foldersManifestPath(path.join(root, 'compiled'));
+    await writeManifest(manifestPath, { folders: [], assignments: { [slideId]: 'folder-a' } });
+    await startVite();
+    const retried = await jsonRequest(`/__slides/example?retirement=${revision}`, {}, 'DELETE');
+    expect(retried.status).toBe(409);
+    expect(await readFile(compiled, 'utf8')).toBe(initial);
+    expect((await readManifest(manifestPath)).assignments).toEqual({ [slideId]: 'folder-a' });
+    const deleted = await jsonRequest('/__slides/example', {}, 'DELETE');
+    expect(deleted.status).toBe(200);
+    await expect(readFile(compiled, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('keeps the agent from writing into the disposable tree in split-source mode', async () => {

@@ -77,6 +77,14 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     );
   }
 
+  function deletionInstance(slideId: string) {
+    return (
+      editorSlideInstance(compiledRoot, slideId) ??
+      editorSlideInstance(retiredRoot, slideId) ??
+      (authoringRoot ? editorSlideInstance(authoringRoot, slideId) : undefined)
+    );
+  }
+
   async function readPublished(slideId: string) {
     const file = resolveSlideEntry(compiledRoot, slideId);
     return file ? await readSlideSource(file) : null;
@@ -312,6 +320,7 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     publishedSlideId,
     retiredSlideId,
     deletionSlideId,
+    deletionInstance,
     publishedAssignmentKeys: (slideId: string, assignments: Record<string, string>) =>
       assignmentKeys(compiledRoot, slideId, assignments),
     retirementAssignmentKeys: (slideId: string, assignments: Record<string, string>) =>

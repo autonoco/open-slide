@@ -22,7 +22,7 @@ import { locTagsPlugin } from './loc-tags-plugin.ts';
 import { notesPlugin } from './notes-plugin.ts';
 import { loadUserConfig, type OpenSlideConfig, openSlidePlugin } from './open-slide-plugin.ts';
 import { publishedPreviewsPlugin } from './published-previews-plugin.ts';
-import { canonicalDirectory } from './routes/context.ts';
+import { canonicalDirectory, requireSeparateEditorDirectory } from './routes/context.ts';
 import { serverInfoPlugin } from './server-info-plugin.ts';
 import { themesPlugin } from './themes-plugin.ts';
 
@@ -95,6 +95,9 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
   const editorActionSourceDir = editorActionBroadcasts ? opts.editorActionSourceDir : undefined;
   const protectedSource =
     opts.editorActionSourceDir && path.resolve(userCwd, opts.editorActionSourceDir);
+  if (editorActionSourceDir && protectedSource) {
+    requireSeparateEditorDirectory(protectedSource, themesAbs, 'public themes');
+  }
   const authoringDeny = protectedSource
     ? [...new Set([protectedSource, canonicalDirectory(protectedSource)])].map(
         (directory) => `${fg.convertPathToPattern(directory)}/**`,

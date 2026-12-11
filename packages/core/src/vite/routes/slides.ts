@@ -512,7 +512,18 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (!requestCheck.ok) {
           return json(res, requestCheck.status, { error: requestCheck.error });
         }
+        const retryRevision = url.searchParams.get('retirement');
+        if (retryRevision !== null && !publication) {
+          return json(res, 409, { error: 'This server does not have pending retirements.' });
+        }
+        const instance = retryRevision === null ? source.deletionInstance(slideId) : undefined;
+        if (retryRevision === null && !instance) {
+          return json(res, 404, { error: 'slide not found' });
+        }
         return await lifecycle(async () => {
+          if (retryRevision === null && source.deletionInstance(slideId) !== instance) {
+            return json(res, 409, { error: 'The slide was replaced. Reopen it before deleting.' });
+          }
           const deletionId = await source.deletionSlideId(slideId);
           const entry = source.entry(deletionId);
           if (!entry) return json(res, 400, { error: 'invalid slideId' });
@@ -547,7 +558,6 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
               }
               return json(res, 200, { ok: true });
             }
-            const retryRevision = url.searchParams.get('retirement');
             if (retryRevision !== null) {
               const live = await pathExists(path.join(ctx.slidesRoot, deletionId, 'index.tsx'));
               if (live || source.retiredRevision(deletionId) !== retryRevision) {
