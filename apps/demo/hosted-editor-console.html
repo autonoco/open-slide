@@ -141,7 +141,9 @@
     run.disabled = busy || test?.running || !ready;
     openFresh.disabled = busy || test?.running || !ready;
     checksum.disabled = busy || test?.running || !source(author);
-    if (ready && !lastAction && !test) result.textContent = 'Both clients are ready.';
+    if (ready && result.textContent === 'Waiting for both clients…') {
+      result.textContent = 'Both clients are ready.';
+    }
   }
   setInterval(checkReady, 250);
 
@@ -216,6 +218,7 @@
     if (!sample || anchor.style.color !== sample.expectedColor) return;
     if (via === 'broadcast') {
       if (!actions.some(action => action.kind === 'set-text' && action.value === sample.text)) return;
+      sample.peerReplay = true;
       if (anchor.getAttribute('data-slide-edit-revision') === revision) return;
       sample.broadcast ??= time - sample.start;
     }
@@ -229,6 +232,7 @@
     const broadcast = samples.filter(sample => sample.first === 'broadcast');
     const compiled = samples.filter(sample => sample.first === 'compiled').length;
     const rejected = samples.filter(sample => sample.error).length;
+    const peerReplays = samples.filter(sample => sample.peerReplay).length;
     const authorReplays = samples.filter(sample => sample.authorReplay).length;
     const latencies = broadcast.map(sample => sample.broadcast).sort((a, b) => a - b);
     const peerRequests = clock(peer).getEntriesByType('resource')
@@ -237,7 +241,7 @@
     const transforms = test.after ? test.after.slideTransforms - test.before.slideTransforms : '…';
     stress.textContent = `${state} · ${samples.length}/${testCount} saves sent · ${broadcast.length} broadcast-first · ${compiled} compiled-first · ${samples.length - broadcast.length - compiled - rejected} unobserved · ${rejected} save errors` +
       ` · peer latency p50 ${percentile(latencies, 0.50)} / p95 ${percentile(latencies, 0.95)} / p99 ${percentile(latencies, 0.99)} / max ${percentile(latencies, 1)} ms` +
-      ` · ${skipped} loopbacks filtered by the relay · ${delivered} relay deliveries · ${authorReplays} author broadcast replays` +
+      ` · ${peerReplays} peer broadcast replays · ${authorReplays} author broadcast replays` +
       ` · ${peerRequests} peer JS patches · ${transforms} Vite slide transforms · ${reloads - test.reloads} peer reloads · longest send gap ${Math.round(test.maxGap)} ms`;
   }
 
