@@ -505,6 +505,7 @@ export const es: Locale = {
     toastRenameFailed: 'Error al renombrar ({status})',
     toastRenamed: 'Renombrado a {name}',
     toastDeleteFailed: 'Error al eliminar ({status})',
+    toastDeletePartial: 'Se guardaron los cambios en {slides}. El archivo sigue en la biblioteca.',
     toastDeleted: '{name} eliminado',
     toastDownloadFailed: 'No se pudo descargar el logo',
     toastFontDownloadFailed: 'No se pudo descargar la fuente',

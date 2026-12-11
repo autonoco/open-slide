@@ -76,15 +76,17 @@ export async function readBody(
     const chunks: Buffer[] = [];
     let size = 0;
     req.on('data', (c: Buffer) => {
+      if (size > limit) return;
       size += c.length;
       if (size > limit) {
-        req.destroy();
+        chunks.length = 0;
         reject(new BodyTooLargeError());
         return;
       }
       chunks.push(c);
     });
     req.on('end', () => {
+      if (size > limit) return;
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw) return resolve({});
       try {

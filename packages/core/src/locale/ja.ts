@@ -506,6 +506,7 @@ export const ja: Locale = {
     toastRenameFailed: '名前の変更に失敗しました ({status})',
     toastRenamed: '{name} に名前を変更しました',
     toastDeleteFailed: '削除に失敗しました ({status})',
+    toastDeletePartial: '{slides} の変更を保存しました。アセットはライブラリに残っています。',
     toastDeleted: '{name} を削除しました',
     toastDownloadFailed: 'ロゴのダウンロードに失敗しました',
     toastFontDownloadFailed: 'フォントのダウンロードに失敗しました',

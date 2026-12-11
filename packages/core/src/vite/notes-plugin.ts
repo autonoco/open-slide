@@ -151,7 +151,7 @@ export function applyNotesEdit(source: string, index: number, text: string): App
 }
 
 export type SaveNotesResult =
-  | ({ ok: true; changed: boolean } & EditorSaveDelivery)
+  | { ok: true; changed: boolean; delivery?: EditorSaveDelivery | Promise<EditorSaveDelivery> }
   | { ok: false; status: number; error: string; layout?: string };
 
 export function readPageLayout(file: string): Promise<string | null> {
@@ -167,7 +167,10 @@ export function saveNotes(
   text: string,
   layout?: string,
   options?: {
-    onWrite: (before: string, after: string) => Promise<EditorSaveDelivery>;
+    onWrite: (
+      before: string,
+      after: string,
+    ) => Promise<{ delivery: EditorSaveDelivery | Promise<EditorSaveDelivery> }>;
     isRetired?: () => Promise<boolean>;
   },
 ): Promise<SaveNotesResult> {
@@ -192,8 +195,8 @@ export function saveNotes(
     if (changed) {
       recordWrite(file);
       await fs.writeFile(file, result.source, 'utf8');
-      const delivery = await options?.onWrite(source, result.source);
-      return { ok: true, changed, ...delivery };
+      const saved = await options?.onWrite(source, result.source);
+      return { ok: true, changed, ...saved };
     }
     return { ok: true, changed };
   });
@@ -262,32 +265,35 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
             return json(res, 400, { error: 'invalid layout' });
           }
 
-          return await source.withCurrentSlide(
+          const result = await source.withCurrentSlide<SaveNotesResult | undefined>(
             requestedId,
             async (slideId, file) => {
               const relay = opts.editorActionRelay;
               const alreadyPublished = !opts.editorActionSourceDir;
               const onWrite =
                 opts.editorActionSourceDir || opts.editorActionBroadcasts
-                  ? async (before: string, after: string): Promise<EditorSaveDelivery> => {
-                      if (relay || alreadyPublished) {
-                        const receipt = await broadcastEditorActions(
-                          server,
-                          {
-                            slideId,
-                            editorClientId: actionOrigin(editorClientId),
-                            baseRevision: source.revision(slideId, before),
-                            revision: source.revision(slideId, after),
-                            actions: [],
-                          },
-                          { relay, alreadyPublished },
-                        );
-                        if (receipt?.editorClientId) return { editorActions: receipt };
+                  ? async (before: string, after: string) => {
+                      const message = {
+                        slideId,
+                        editorClientId: actionOrigin(editorClientId),
+                        baseRevision: source.revision(slideId, before),
+                        revision: source.revision(slideId, after),
+                        actions: [],
+                      };
+                      if (relay && message.editorClientId) {
+                        return { delivery: source.relaySavedActions(server, message, relay) };
                       }
-                      return source.publishForResponse(server, slideId, after);
+                      if (!relay && alreadyPublished) {
+                        const receipt = await broadcastEditorActions(server, message, {
+                          alreadyPublished,
+                        });
+                        if (receipt?.editorClientId)
+                          return { delivery: { editorActions: receipt } };
+                      }
+                      return { delivery: await source.publishForResponse(server, slideId, after) };
                     }
                   : undefined;
-              const result = await saveNotes(
+              return saveNotes(
                 file,
                 index,
                 text,
@@ -297,19 +303,21 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
                   isRetired: alreadyPublished ? undefined : () => source.hasRetired(slideId),
                 },
               );
-              if (!result.ok) {
-                return json(res, result.status, { error: result.error, layout: result.layout });
-              }
-              return json(res, 200, result);
             },
-            (status) =>
+            (status) => {
               json(res, status, {
                 error:
                   status === 404
                     ? 'slide not found'
                     : 'The slide was replaced. Reopen it to edit notes.',
-              }),
+              });
+            },
           );
+          if (!result) return;
+          if (!result.ok)
+            return json(res, result.status, { error: result.error, layout: result.layout });
+          const { delivery, ...savedNote } = result;
+          return json(res, 200, { ...savedNote, ...(await delivery) });
         } catch (err) {
           json(res, 500, { error: String((err as Error).message ?? err) });
         }

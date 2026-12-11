@@ -42,6 +42,7 @@ test.describe('asset manager', () => {
       if (route.request().method() === 'GET') {
         return route.fulfill({ json: { revision, usages: [published], totalCount: 1 } });
       }
+      expect(route.request().method()).toBe('POST');
       confirmations++;
       expect(route.request().postDataJSON()).toEqual({ revision });
       return route.fulfill({
@@ -74,6 +75,51 @@ test.describe('asset manager', () => {
     expect(confirmations).toBe(1);
     expect(mutations).toBe(0);
     expect((await request.get(assetPath)).ok()).toBe(true);
+  });
+
+  test('ignores a removal conflict after a newer dialog is cancelled', async ({
+    page,
+    request,
+  }) => {
+    const assetPath = `/__assets/@global/${ASSET}`;
+    expect((await request.post(assetPath, { data: TINY_PNG })).ok()).toBe(true);
+    const plan = { revision: 'a'.repeat(64), usages: [], totalCount: 0 };
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route(`**${assetPath}/removal`, async (route) => {
+      if (route.request().method() === 'GET') return route.fulfill({ json: plan });
+      expect(route.request().method()).toBe('POST');
+      await held;
+      await route.fulfill({ status: 409, json: { plan: { ...plan, revision: 'b'.repeat(64) } } });
+    });
+    await page.goto('/assets');
+    const actions = page.getByRole('button', { name: `Actions for ${ASSET}` });
+    const dialog = page.getByRole('dialog', { name: 'Delete asset' });
+    await actions.click();
+    await page.getByRole('menuitem', { name: 'Delete' }).click();
+    const pending = page.waitForRequest(
+      (req) => req.method() === 'POST' && req.url().endsWith('/removal'),
+    );
+    try {
+      await dialog.getByRole('button', { name: 'Delete', exact: true }).click();
+      await pending;
+      await actions.click();
+      await page.getByRole('menuitem', { name: 'Delete' }).click();
+      await dialog.getByRole('button', { name: 'Cancel' }).click();
+      const conflict = page.waitForResponse(
+        (res) => res.status() === 409 && res.url().endsWith('/removal'),
+      );
+      release();
+      await (await conflict).finished();
+      await page.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      );
+      await expect(dialog).toHaveCount(0);
+    } finally {
+      release();
+    }
   });
 });
 

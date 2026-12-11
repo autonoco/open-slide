@@ -786,6 +786,11 @@ describe('lazy editor source and revisions', () => {
     );
     expect(await readFile(compiled, 'utf8')).toBe(imported);
     expect(await readFile(authoring, 'utf8')).toBe(imported);
+    for (const rootName of ['compiled', 'authoring']) {
+      expect(await readFile(path.join(root, rootName, 'new-use', 'index.tsx'), 'utf8')).toContain(
+        "import photo from '@assets/photo.png'",
+      );
+    }
     expect(await readFile(file, 'utf8')).toBe('image');
     const removed = await jsonRequest(route, { revision: current.revision });
     expect(removed.status).toBe(200);
@@ -805,6 +810,8 @@ describe('lazy editor source and revisions', () => {
       "import photo from '@assets/photo.png';\nexport default [() => <img src={photo} />];";
     await writeFile(compiled, imported);
     await writeFile(authoring, imported);
+    await fs.chmod(compiled, 0o640);
+    await fs.chmod(authoring, 0o600);
     const route = '/__assets/@global/photo.png/removal';
     const getPlan = async () => (await fetch(new URL(route, origin))).json();
     const plan = await getPlan();
@@ -821,6 +828,7 @@ describe('lazy editor source and revisions', () => {
         pendingPublication: slideId,
       });
       expect(await readFile(authoring, 'utf8')).toContain('ImagePlaceholder');
+      expect((await fs.stat(authoring)).mode & 0o777).toBe(0o600);
       expect(await readFile(compiled, 'utf8')).toBe(imported);
       expect(await readFile(file, 'utf8')).toBe('image');
     } finally {
@@ -832,7 +840,55 @@ describe('lazy editor source and revisions', () => {
     expect(removed.status).toBe(200);
     await expect(removed.json()).resolves.toMatchObject({ changedSlides: [slideId] });
     expect(await readFile(compiled, 'utf8')).toContain('ImagePlaceholder');
+    expect((await fs.stat(compiled)).mode & 0o777).toBe(0o640);
     await expect(readFile(file, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps a source write that lands after removal planning and rejects oversized confirmations', async () => {
+    const directory = path.join(root, 'assets');
+    await mkdir(directory);
+    const file = path.join(directory, 'photo.png');
+    await writeFile(file, 'image');
+    const imported =
+      "import photo from '@assets/photo.png';\nexport default [() => <img src={photo} />];";
+    await writeFile(compiled, imported);
+    await writeFile(authoring, imported);
+    const route = '/__assets/@global/photo.png/removal';
+    const confirmation = await fetch(new URL(route, origin));
+    const plan = await confirmation.json();
+    const oversized = await jsonRequest(route, {
+      revision: plan.revision,
+      extra: ' '.repeat(1024),
+    });
+    expect(oversized.status).toBe(413);
+    const latest = imported.replace(
+      '<img src={photo} />',
+      '<img src={photo} alt="Saved while confirming" />',
+    );
+    const read = fs.readFile;
+    let injected = false;
+    const concurrentSave = vi
+      .spyOn(fs, 'readFile')
+      .mockImplementation(async (filename, options) => {
+        const content = await read(filename, options);
+        if (!injected && filename === authoring) {
+          injected = true;
+          await writeFile(authoring, latest);
+        }
+        return content;
+      });
+    try {
+      const conflict = await jsonRequest(route, { revision: plan.revision });
+      expect(conflict.status).toBe(409);
+      const body = await conflict.json();
+      expect(body.plan.revision).not.toBe(plan.revision);
+      expect(body.changedSlides).toEqual([]);
+      expect(await readFile(authoring, 'utf8')).toBe(latest);
+      expect(await readFile(compiled, 'utf8')).toBe(imported);
+      expect(await readFile(file, 'utf8')).toBe('image');
+    } finally {
+      concurrentSave.mockRestore();
+    }
   });
 
   it('reports draft asset-revert constraints only to an authorized editor', async () => {
@@ -2161,6 +2217,66 @@ describe('lazy editor source and revisions', () => {
     const saved = await readFile(authoring, 'utf8');
     expect(saved).toContain('Still saved');
     expect(await readFile(compiled, 'utf8')).toBe(saved);
+  });
+
+  it('keeps other slides available while ordering edit and notes delivery on one slide', async () => {
+    await writeFixture('compiled', 'other');
+    await writeFixture('authoring', 'other');
+    let startDelivery!: () => void;
+    let releaseRelay!: () => void;
+    const delivering = new Promise<void>((resolve) => {
+      startDelivery = resolve;
+    });
+    const hold = new Promise<void>((resolve) => {
+      releaseRelay = resolve;
+    });
+    relay.mockImplementationOnce(async () => {
+      startDelivery();
+      await hold;
+    });
+    const savingEdit = jsonRequest('/__edit', {
+      baseRevision: revisionOf(initial),
+      line: 3,
+      column: 4,
+      editorTarget: 'headline',
+      editorClientId,
+      ops: [{ kind: 'set-text', value: 'Saved while the relay waits' }],
+    });
+    let savingNotes: Promise<Response> | undefined;
+    try {
+      const first = await Promise.race([
+        delivering.then(() => 'relay'),
+        savingEdit.then((r) => r.status),
+      ]);
+      expect(first).toBe('relay');
+      savingNotes = jsonRequest(
+        '/__notes',
+        { index: 0, text: 'Queued notes', editorClientId },
+        'PUT',
+      );
+      await vi.waitFor(async () =>
+        expect(await readFile(authoring, 'utf8')).toContain('Queued notes'),
+      );
+      expect(relay).toHaveBeenCalledTimes(1);
+      const deleting = jsonRequest('/__slides/other', {}, 'DELETE');
+      expect(
+        await Promise.race([
+          deleting.then((r) => r.status),
+          savingEdit.then(() => 'relay finished'),
+        ]),
+      ).toBe(200);
+      releaseRelay();
+      const [edit, notes] = await Promise.all([savingEdit, savingNotes]);
+      expect([edit.status, notes.status]).toEqual([200, 200]);
+      expect(relay).toHaveBeenCalledTimes(2);
+      const [firstAction, secondAction] = relay.mock.calls.map(([action]) => action);
+      expect(secondAction.baseRevision).toBe(firstAction.revision);
+      expect(secondAction.sequence).toBeGreaterThan(firstAction.sequence ?? 0);
+      expect(await readFile(compiled, 'utf8')).toBe(initial);
+    } finally {
+      releaseRelay();
+      await Promise.allSettled([savingEdit, savingNotes]);
+    }
   });
 
   it('publishes split-source saves when neither the host relay nor Vite socket is connected', async () => {

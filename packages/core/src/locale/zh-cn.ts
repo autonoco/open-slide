@@ -496,6 +496,7 @@ export const zhCN: Locale = {
     toastRenameFailed: '重命名失败 ({status})',
     toastRenamed: '已重命名为 {name}',
     toastDeleteFailed: '删除失败 ({status})',
+    toastDeletePartial: '已保存 {slides} 中的更改。素材仍保留在资源库中。',
     toastDeleted: '已删除 {name}',
     toastDownloadFailed: '下载 Logo 失败',
     toastFontDownloadFailed: '下载字体失败',

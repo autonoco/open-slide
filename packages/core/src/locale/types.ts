@@ -517,6 +517,7 @@ export type Locale = {
     toastRenamed: string;
     /** template: "Delete failed ({status})" */
     toastDeleteFailed: string;
+    toastDeletePartial?: string;
     /** template: "Deleted {name}" */
     toastDeleted: string;
     toastDownloadFailed: string;

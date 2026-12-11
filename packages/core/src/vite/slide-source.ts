@@ -2,13 +2,22 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { type Logger, normalizePath, type ViteDevServer } from 'vite';
-import type { SlidePublicationResult } from '../app/lib/editor-action-protocol.ts';
+import type {
+  EditorActionRelay,
+  EditorActions,
+  EditorSaveDelivery,
+  SlidePublicationResult,
+} from '../app/lib/editor-action-protocol.ts';
 import {
   resolveSlideEntry,
   SLIDE_ID_RE,
   type SlideDirectoryPublication,
 } from '../editing/slide-ops.ts';
-import { editorSlideInstance, editorSourceRevision } from './editor-actions.ts';
+import {
+  broadcastEditorActions,
+  editorSlideInstance,
+  editorSourceRevision,
+} from './editor-actions.ts';
 import type { ResolvePublicEditorPath } from './editor-source-boundary.ts';
 import { withFileLock } from './file-lock.ts';
 import { readSlideSource } from './routes/context.ts';
@@ -200,6 +209,39 @@ export function slideSource(
     return { published: false, publicationOrder, publicationRevision: revision(slideId, source) };
   }
 
+  function relaySavedActions(
+    server: ViteDevServer,
+    message: EditorActions,
+    relay: EditorActionRelay,
+  ): Promise<EditorSaveDelivery> {
+    const { slideId } = message;
+    const instance = editorSlideInstance(compiledRoot, slideId);
+    const deliveryKey = `${compiledRoot}\0editor-actions:${slideId}`;
+    return withFileLock(deliveryKey, async () => {
+      const receipt = await broadcastEditorActions(server, message, {
+        relay,
+        alreadyPublished: !authoringRoot,
+      });
+      if (receipt) return { editorActions: receipt };
+      return withCurrentSlide(
+        slideId,
+        (currentId, file) =>
+          withFileLock(file, async () => {
+            if (
+              editorSlideInstance(compiledRoot, currentId) !== instance ||
+              (await hasRetired(currentId))
+            ) {
+              return {};
+            }
+            // Another save may finish while delivery is pending. Publish the latest saved source.
+            const saved = await readSlideSource(file);
+            return saved === null ? {} : publishForResponse(server, currentId, saved);
+          }),
+        () => ({}),
+      );
+    });
+  }
+
   async function recoverInstallations(logger: Logger) {
     if (!authoringRoot) return;
     const savedRoot = authoringRoot;
@@ -335,6 +377,7 @@ export function slideSource(
     publish,
     publishSaved,
     publishForResponse,
+    relaySavedActions,
     staleChangeMessage,
     recoverInstallations,
     publication,
@@ -385,8 +428,10 @@ export function withSlideLifecycleLock<T>(compiledRoot: string, action: () => Pr
 
 export async function replaceSlideSource(file: string, content: string, logger: Logger) {
   const temp = `${file}.${randomUUID()}.tmp`;
+  const mode = (await fs.stat(file)).mode & 0o777;
   try {
-    await fs.writeFile(temp, content, 'utf8');
+    await fs.writeFile(temp, content, { encoding: 'utf8', flag: 'wx', mode });
+    await fs.chmod(temp, mode);
     await fs.rename(temp, file);
   } finally {
     await cleanup(logger, temp, false);

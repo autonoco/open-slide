@@ -496,6 +496,7 @@ export const zhTW: Locale = {
     toastRenameFailed: '重新命名失敗 ({status})',
     toastRenamed: '已重新命名為 {name}',
     toastDeleteFailed: '刪除失敗 ({status})',
+    toastDeletePartial: '已儲存 {slides} 中的變更。素材仍保留在資源庫中。',
     toastDeleted: '已刪除 {name}',
     toastDownloadFailed: '下載 Logo 失敗',
     toastFontDownloadFailed: '下載字型失敗',

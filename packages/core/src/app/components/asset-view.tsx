@@ -178,6 +178,13 @@ export function AssetView({ slideId }: Props) {
     scope: string;
     plan: AssetRemovalPlan | null;
   } | null>(null);
+  const removalInteraction = useRef({ scope: effectiveSlideId, version: 0 });
+  useEffect(() => {
+    const interaction = removalInteraction.current;
+    if (interaction.scope !== effectiveSlideId) {
+      removalInteraction.current = { scope: effectiveSlideId, version: interaction.version + 1 };
+    }
+  }, [effectiveSlideId]);
   const confirmDelete = pendingDelete?.scope === effectiveSlideId ? pendingDelete : null;
   const [renaming, setRenaming] = useState<string | null>(null);
   const [logoSearchOpen, setLogoSearchOpen] = useState(false);
@@ -285,6 +292,7 @@ export function AssetView({ slideId }: Props) {
   }
 
   function prepareDelete(asset: AssetEntry) {
+    const interaction = ++removalInteraction.current.version;
     const pending = { asset, scope: effectiveSlideId, plan: null };
     setPendingDelete(pending);
     getAssetRemovalPlan(effectiveSlideId, asset.name)
@@ -293,26 +301,37 @@ export function AssetView({ slideId }: Props) {
       })
       .catch((error) => {
         setPendingDelete((current) => (current === pending ? null : current));
-        toast.error(String(error));
+        if (removalInteraction.current.version === interaction) toast.error(String(error));
       });
+  }
+
+  function cancelRemoval() {
+    removalInteraction.current.version++;
+    setPendingDelete(null);
   }
 
   async function confirmRemoval() {
     if (!confirmDelete?.plan || confirmDelete.plan.usages.some((usage) => usage.manual)) return;
     const { asset, plan } = confirmDelete;
+    const interaction = ++removalInteraction.current.version;
     setPendingDelete(null);
     try {
       const result = await remove(asset.name, plan.revision);
       const updatedPlan = result.plan;
       if (updatedPlan) {
-        setPendingDelete((current) => current ?? { ...confirmDelete, plan: updatedPlan });
-        return;
+        setPendingDelete((current) =>
+          removalInteraction.current.version === interaction
+            ? (current ?? { ...confirmDelete, plan: updatedPlan })
+            : current,
+        );
+        if (!result.changedSlides?.length) return;
       }
       if (!result.ok) {
         toast.error(result.error ?? format(t.asset.toastDeleteFailed, { status: result.status }), {
-          description: result.changedSlides?.length
-            ? `Saved changes in ${result.changedSlides.join(', ')}. The asset is still in the library.`
-            : undefined,
+          description:
+            result.changedSlides?.length && t.asset.toastDeletePartial
+              ? format(t.asset.toastDeletePartial, { slides: result.changedSlides.join(', ') })
+              : undefined,
           action:
             result.changedSlides?.length || result.pendingPublication
               ? { label: t.asset.deleteMenuItem, onClick: () => prepareDelete(asset) }
@@ -372,7 +391,13 @@ export function AssetView({ slideId }: Props) {
           {lockedToGlobal ? (
             <span className="eyebrow">{t.asset.eyebrow}</span>
           ) : (
-            <Tabs value={scope} onValueChange={(next) => setScope(next as Scope)}>
+            <Tabs
+              value={scope}
+              onValueChange={(next) => {
+                cancelRemoval();
+                setScope(next as Scope);
+              }}
+            >
               <TabsList>
                 <TabsTrigger value="slide">{t.asset.scopeSlide}</TabsTrigger>
                 <TabsTrigger value="global">{t.asset.scopeGlobal}</TabsTrigger>
@@ -642,7 +667,7 @@ export function AssetView({ slideId }: Props) {
         <DeleteDialog
           asset={confirmDelete.asset}
           usages={confirmDelete.plan?.usages ?? null}
-          onCancel={() => setPendingDelete(null)}
+          onCancel={cancelRemoval}
           onConfirm={confirmRemoval}
         />
       )}

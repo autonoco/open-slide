@@ -499,6 +499,7 @@ export const en: Locale = {
     toastRenameFailed: 'Rename failed ({status})',
     toastRenamed: 'Renamed to {name}',
     toastDeleteFailed: 'Delete failed ({status})',
+    toastDeletePartial: 'Saved changes in {slides}. The asset is still in the library.',
     toastDeleted: 'Deleted {name}',
     toastDownloadFailed: 'Failed to download logo',
     toastFontDownloadFailed: 'Failed to download font',

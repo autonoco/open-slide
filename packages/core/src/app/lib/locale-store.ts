@@ -37,6 +37,7 @@ const configLocale = customLocale && {
     ...customLocale.asset,
     deleteAssetManualHint:
       customLocale.asset.deleteAssetManualHint ?? en.asset.deleteAssetManualHint,
+    toastDeletePartial: customLocale.asset.toastDeletePartial ?? en.asset.toastDeletePartial,
   },
 };
 

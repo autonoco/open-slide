@@ -28,7 +28,7 @@ import { type SourceUpdate, saveAssetRevert } from '../asset-revert.ts';
 import { editorSourceRevision } from '../editor-actions.ts';
 import { withFileLock } from '../file-lock.ts';
 import { slideSource, withSlideLifecycleLock } from '../slide-source.ts';
-import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
+import { type ApiContext, BodyTooLargeError, json, readBody, readSlideSource } from './context.ts';
 
 // GET    /__assets/:scope                     list assets in slide or @global
 // GET    /__assets/:scope/:file               serve raw asset bytes
@@ -43,6 +43,8 @@ type AssetUse = {
   served?: SourceUpdate;
   saved?: SourceUpdate;
 };
+
+const ASSET_REMOVAL_BODY_LIMIT = 1024;
 
 export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): void {
   const sourceRoot = ctx.editorActionSourceRoot ?? ctx.slidesRoot;
@@ -210,8 +212,14 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
       const sourceFile = slides.entry(slideId);
       if (!sourceFile || !served || !saved) throw new Error('Incomplete asset removal plan');
       try {
-        const receipt = await withFileLock(sourceFile, () =>
-          saveAssetRevert(
+        const receipt = await withFileLock(sourceFile, async () => {
+          if (
+            (await readSlideSource(sourceFile)) !== saved.before ||
+            (ctx.editorActionSourceRoot && (await slides.readPublished(slideId)) !== served.before)
+          ) {
+            return null;
+          }
+          return saveAssetRevert(
             sourceFile,
             saved,
             served,
@@ -219,8 +227,20 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
             ctx.editorActionSourceRoot
               ? (content) => slides.publishSaved(server, slideId, content)
               : undefined,
-          ),
-        );
+          );
+        });
+        if (!receipt) {
+          const asset = await publicAsset(file);
+          const current = asset && (await assetRemovalPlan(scope, filename, file, asset));
+          return {
+            status: 409,
+            body: {
+              error: 'The asset or its references have changed.',
+              plan: current?.plan,
+              changedSlides,
+            },
+          };
+        }
         if (receipt.changed || (receipt.ok && served.before !== served.after))
           changedSlides.push(slideId);
         if (!receipt.ok) {
@@ -291,7 +311,9 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           const requestCheck = validateMutationRequest(req, { requireJsonBody: true });
           if (!requestCheck.ok)
             return json(res, requestCheck.status, { error: requestCheck.error });
-          const body = (await readBody(req)) as { revision?: unknown } | null;
+          const body = (await readBody(req, ASSET_REMOVAL_BODY_LIMIT)) as {
+            revision?: unknown;
+          } | null;
           if (typeof body?.revision !== 'string' || !/^[a-f0-9]{64}$/.test(body.revision)) {
             return json(res, 400, { error: 'missing removal revision' });
           }
@@ -531,6 +553,10 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
 
       return next();
     } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        res.setHeader('Connection', 'close');
+        return json(res, 413, { error: err.message });
+      }
       json(res, 500, { error: String((err as Error).message ?? err) });
     }
   });

@@ -75,22 +75,24 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     revision: sourceRevision,
     publishSaved,
     publishForResponse,
+    relaySavedActions,
     staleChangeMessage,
     hasRetired,
     withCurrentSlide,
   } = slideSource(ctx.slidesRoot, sourceRoot, ctx.resolvePublicEditorPath);
-  const withEditorLock = (
+  const withEditorLock = <T>(
     res: ServerResponse,
     requestedId: string,
-    edit: (slideId: string, file: string) => Promise<void>,
+    edit: (slideId: string, file: string) => Promise<T>,
   ) =>
-    withCurrentSlide(
+    withCurrentSlide<T | undefined>(
       requestedId,
       (slideId, file) => withFileLock(file, () => edit(slideId, file)),
-      (status) =>
+      (status) => {
         json(res, status, {
           error: status === 404 ? 'slide not found' : 'The slide was replaced. Reopen it to edit.',
-        }),
+        });
+      },
     );
 
   async function missingNewAsset(slideId: string, before: string, after: string) {
@@ -145,7 +147,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     edits: BatchEdit[],
     results: BatchEditResult[],
     editorClientId?: string,
-  ): Promise<EditorSaveDelivery> {
+  ): Promise<{ delivery: EditorSaveDelivery | Promise<EditorSaveDelivery> }> {
     const relay = ctx.editorActionRelay;
     const message =
       ctx.editorActionBroadcasts && (relay || !sourceRoot)
@@ -161,13 +163,17 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     await fs.writeFile(file, updated, 'utf8');
     if (message && coversEditorEdits(message, edits)) {
       message.editorClientId = actionOrigin(editorClientId);
-      const receipt = await broadcastEditorActions(server, message, {
-        relay,
-        alreadyPublished: !sourceRoot,
-      });
-      if (receipt) return receipt.editorClientId ? { editorActions: receipt } : {};
+      if (relay && message.editorClientId) {
+        return { delivery: relaySavedActions(server, message, relay) };
+      }
+      if (!relay) {
+        const receipt = await broadcastEditorActions(server, message, {
+          alreadyPublished: !sourceRoot,
+        });
+        if (receipt) return { delivery: receipt.editorClientId ? { editorActions: receipt } : {} };
+      }
     }
-    return publishForResponse(server, slideId, updated);
+    return { delivery: await publishForResponse(server, slideId, updated) };
   }
 
   function staleSource(slideId: string, source: string, revision?: string): boolean {
@@ -192,7 +198,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
         if (!Array.isArray(body.ops)) return json(res, 400, { error: 'missing ops' });
 
         const { line, column = 0, ops } = body;
-        return await withEditorLock(res, requestedId, async (slideId, file) => {
+        const respond = await withEditorLock(res, requestedId, async (slideId, file) => {
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
 
@@ -216,7 +222,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           const changed = result.source !== source;
           const missing = await missingNewAsset(slideId, source, result.source);
           if (missing) return json(res, 409, { error: missing });
-          const delivery = changed
+          const saved = changed
             ? await saveEdit(
                 file,
                 slideId,
@@ -227,8 +233,9 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
                 body.editorClientId,
               )
             : undefined;
-          return json(res, 200, { ok: true, changed, ...delivery });
+          return async () => json(res, 200, { ok: true, changed, ...(await saved?.delivery) });
         });
+        return await respond?.();
       }
 
       if (url.pathname === '/revert-asset') {
@@ -293,7 +300,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
         if (!Array.isArray(body.edits)) return json(res, 400, { error: 'missing edits' });
 
         const requestedEdits = body.edits;
-        return await withEditorLock(res, requestedId, async (slideId, file) => {
+        const respond = await withEditorLock(res, requestedId, async (slideId, file) => {
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
           if (staleSource(slideId, source, body.baseRevision)) {
@@ -317,7 +324,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           }
           const missing = await missingNewAsset(slideId, source, updated);
           if (missing) return json(res, 409, { error: missing });
-          const delivery = changed
+          const saved = changed
             ? await saveEdit(file, slideId, source, updated, edits, results, body.editorClientId)
             : undefined;
           const undoToken =
@@ -329,8 +336,10 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
                   instance: editorSlideInstance(ctx.slidesRoot, slideId),
                 })
               : undefined;
-          return json(res, 200, { ok: true, changed, results, undoToken, ...delivery });
+          return async () =>
+            json(res, 200, { ok: true, changed, results, undoToken, ...(await saved?.delivery) });
         });
+        return await respond?.();
       }
 
       if (url.pathname === '/restore') {
