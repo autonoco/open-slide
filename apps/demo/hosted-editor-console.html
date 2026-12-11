@@ -328,6 +328,8 @@
     return {
       bytes: bytes.byteLength,
       hash: Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join(''),
+      ray: response.headers.get('cf-ray'),
+      advertised,
       digestMatches: advertised === undefined ? undefined : advertised === btoa(String.fromCharCode(...digest)),
     };
   }
@@ -351,23 +353,44 @@
         const count = Math.min(20, Math.max(1, Math.floor((128 * 1024 * 1024) / (40 * first.bytes))));
         let attempted = 0;
         let valid = 0;
-        let advertised = 0;
-        let mismatches = 0;
+        let bodyChanges = 0;
+        let digestMismatches = 0;
         const hashes = new Set();
+        const advertised = new Set();
+        const lengths = new Set();
+        const failures = new Map();
+        let mismatchSample;
         for (let round = 0; round < count; round++) {
           const batch = await Promise.allSettled(Array.from({ length: 40 }, () => hashAsset(href)));
           attempted += batch.length;
           for (const entry of batch) {
-            if (entry.status !== 'fulfilled') continue;
+            if (entry.status !== 'fulfilled') {
+              const failure = entry.reason.message || entry.reason.name;
+              failures.set(failure, (failures.get(failure) ?? 0) + 1);
+              continue;
+            }
+            const item = entry.value;
             valid++;
-            hashes.add(entry.value.hash);
-            if (entry.value.digestMatches !== undefined) advertised++;
-            if (entry.value.hash !== first.hash || entry.value.digestMatches === false) mismatches++;
+            lengths.add(item.bytes);
+            hashes.add(item.hash);
+            if (item.hash !== first.hash) bodyChanges++;
+            if (item.advertised !== undefined) advertised.add(item.advertised);
+            if (item.digestMatches === false) {
+              digestMismatches++;
+              mismatchSample ??= item;
+            }
           }
           if (batch.some(entry => entry.status === 'rejected')) break;
         }
-        results.push(new URL(href).pathname + ': ' + valid + '/' + attempted + ' JavaScript responses, ' +
-          hashes.size + ' distinct hashes, ' + mismatches + ' mismatches, ' + advertised + ' Content-Digest headers, first SHA-256 ' + first.hash + '.');
+        results.push(
+          new URL(href).pathname + ': ' + valid + '/' + attempted + ' JavaScript responses, ' +
+          hashes.size + ' body hashes (' + bodyChanges + ' differed from the reference), ' +
+          advertised.size + ' advertised hashes, ' + digestMismatches + ' body/header mismatches. ' +
+          'Lengths: ' + [...lengths].join(', ') + ' bytes. ' +
+          (failures.size ? 'Failures: ' + [...failures].map(([name, n]) => n + ' × ' + name).join(', ') + '. ' : '') +
+          (mismatchSample ? 'Example Ray ' + mismatchSample.ray + '. ' : '') +
+          'Reference SHA-256: ' + first.hash + '.',
+        );
       }
       if (!original.length) results.push('The original Vite dependency was not requested on this bundled page.');
       checksums.textContent = results.join(' ');
