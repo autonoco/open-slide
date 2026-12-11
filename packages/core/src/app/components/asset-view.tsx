@@ -57,16 +57,15 @@ import {
   filterAssets,
   sortAssets,
 } from '@/lib/asset-filter';
+import type { AssetRemovalPlan, AssetUsage } from '@/lib/asset-removal-protocol';
 import {
   type AssetEntry,
-  type AssetUsage,
   fetchFontAsFile,
   fetchSvgAsFile,
   GLOBAL_ASSET_SCOPE,
   type GoogleFontItem,
-  listAssetUsages,
+  getAssetRemovalPlan,
   renamedCopy,
-  revertAssetUsage,
   type SvglItem,
   searchGoogleFonts,
   searchSvgl,
@@ -177,7 +176,7 @@ export function AssetView({ slideId }: Props) {
   const [pendingDelete, setPendingDelete] = useState<{
     asset: AssetEntry;
     scope: string;
-    usages: AssetUsage[] | null;
+    plan: AssetRemovalPlan | null;
   } | null>(null);
   const confirmDelete = pendingDelete?.scope === effectiveSlideId ? pendingDelete : null;
   const [renaming, setRenaming] = useState<string | null>(null);
@@ -286,16 +285,49 @@ export function AssetView({ slideId }: Props) {
   }
 
   function prepareDelete(asset: AssetEntry) {
-    const pending = { asset, scope: effectiveSlideId, usages: null };
+    const pending = { asset, scope: effectiveSlideId, plan: null };
     setPendingDelete(pending);
-    listAssetUsages(effectiveSlideId, asset.name)
-      .then((usages) => {
-        setPendingDelete((current) => (current === pending ? { ...pending, usages } : current));
+    getAssetRemovalPlan(effectiveSlideId, asset.name)
+      .then((plan) => {
+        setPendingDelete((current) => (current === pending ? { ...pending, plan } : current));
       })
       .catch((error) => {
         setPendingDelete((current) => (current === pending ? null : current));
         toast.error(String(error));
       });
+  }
+
+  async function confirmRemoval() {
+    if (!confirmDelete?.plan || confirmDelete.plan.usages.some((usage) => usage.manual)) return;
+    const { asset, plan } = confirmDelete;
+    setPendingDelete(null);
+    try {
+      const result = await remove(asset.name, plan.revision);
+      const updatedPlan = result.plan;
+      if (updatedPlan) {
+        setPendingDelete((current) => current ?? { ...confirmDelete, plan: updatedPlan });
+        return;
+      }
+      if (!result.ok) {
+        toast.error(result.error ?? format(t.asset.toastDeleteFailed, { status: result.status }), {
+          description: result.changedSlides?.length
+            ? `Saved changes in ${result.changedSlides.join(', ')}. The asset is still in the library.`
+            : undefined,
+          action:
+            result.changedSlides?.length || result.pendingPublication
+              ? { label: t.asset.deleteMenuItem, onClick: () => prepareDelete(asset) }
+              : undefined,
+        });
+        return;
+      }
+      toast.success(
+        plan.totalCount > 0
+          ? format(t.asset.toastDeletedWithRevert, { name: asset.name, count: plan.totalCount })
+          : format(t.asset.toastDeleted, { name: asset.name }),
+      );
+    } catch (error) {
+      toast.error(String(error));
+    }
   }
 
   if (!available) {
@@ -609,52 +641,9 @@ export function AssetView({ slideId }: Props) {
       {confirmDelete && (
         <DeleteDialog
           asset={confirmDelete.asset}
-          usages={confirmDelete.usages}
+          usages={confirmDelete.plan?.usages ?? null}
           onCancel={() => setPendingDelete(null)}
-          onConfirm={async () => {
-            const { asset: target, usages } = confirmDelete;
-            if (!usages || usages.some((usage) => usage.manual)) return;
-            setPendingDelete(null);
-            try {
-              const latest = await listAssetUsages(confirmDelete.scope, target.name);
-              const confirmed = new Map(usages.map((usage) => [usage.slideId, usage.count]));
-              if (
-                latest.length !== usages.length ||
-                latest.some((usage) => usage.manual || confirmed.get(usage.slideId) !== usage.count)
-              ) {
-                setPendingDelete((current) => current ?? { ...confirmDelete, usages: latest });
-                return;
-              }
-            } catch (error) {
-              toast.error(String(error));
-              return;
-            }
-            const assetPath =
-              scope === 'global' ? `@assets/${target.name}` : `./assets/${target.name}`;
-            for (const u of usages) {
-              const rev = await revertAssetUsage(u.slideId, assetPath);
-              if (!rev.ok) {
-                toast.error(rev.error ?? format(t.asset.toastRevertFailed, { slideId: u.slideId }));
-                return;
-              }
-            }
-            const res = await remove(target.name);
-            if (!res.ok) {
-              toast.error(format(t.asset.toastDeleteFailed, { status: res.status }));
-              return;
-            }
-            const totalUsages = usages.reduce((acc, u) => acc + u.count, 0);
-            if (totalUsages > 0) {
-              toast.success(
-                format(t.asset.toastDeletedWithRevert, {
-                  name: target.name,
-                  count: totalUsages,
-                }),
-              );
-            } else {
-              toast.success(format(t.asset.toastDeleted, { name: target.name }));
-            }
-          }}
+          onConfirm={confirmRemoval}
         />
       )}
 

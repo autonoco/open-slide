@@ -1,6 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { ViteDevServer } from 'vite';
+import type {
+  AssetRemovalPlan,
+  AssetRemovalResult,
+  AssetUsage,
+} from '../../app/lib/asset-removal-protocol.ts';
 import {
   applyRevertAsset,
   findAssetUsages,
@@ -19,6 +24,8 @@ import {
 } from '../../files/assets.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
 import { matchManagedAssetImport } from '../asset-imports.ts';
+import { type SourceUpdate, saveAssetRevert } from '../asset-revert.ts';
+import { editorSourceRevision } from '../editor-actions.ts';
 import { withFileLock } from '../file-lock.ts';
 import { slideSource, withSlideLifecycleLock } from '../slide-source.ts';
 import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
@@ -29,10 +36,21 @@ import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
 // PATCH  /__assets/:scope/:file               rename { name }
 // DELETE /__assets/:scope/:file               delete
 // GET    /__assets/:scope/:file/usages        count <img src={import}> references
+// GET/POST /__assets/:scope/:file/removal      confirm or apply a removal plan
+
+type AssetUse = {
+  usage: AssetUsage;
+  served?: SourceUpdate;
+  saved?: SourceUpdate;
+};
 
 export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): void {
   const sourceRoot = ctx.editorActionSourceRoot ?? ctx.slidesRoot;
-  const slides = slideSource(ctx.slidesRoot, ctx.editorActionSourceRoot);
+  const slides = slideSource(
+    ctx.slidesRoot,
+    ctx.editorActionSourceRoot,
+    ctx.resolvePublicEditorPath,
+  );
   const { resolvePublicEditorPath } = ctx;
 
   async function publicAsset(file: string) {
@@ -73,13 +91,13 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
   }
 
   async function isAssetImported(scope: string, filename: string, file: string) {
-    if (!ctx.editorActionSourceRoot) return false;
     const assetPath = scope === GLOBAL_SCOPE ? `@assets/${filename}` : `./assets/${filename}`;
     for await (const { slideId, source } of sources(scope)) {
       if (hasAssetImport(source, matchManagedAssetImport(ctx, slideId, assetPath, file))) {
         return true;
       }
     }
+    if (!ctx.editorActionSourceRoot) return false;
     for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
       if (hasAssetImport(source, matchManagedAssetImport(ctx, slideId, assetPath, file))) {
         return true;
@@ -88,8 +106,14 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
     return false;
   }
 
-  async function removeAsset(scope: string, filename: string, file: string, entry: string) {
-    if (await isAssetImported(scope, filename, file)) {
+  async function removeAsset(
+    scope: string,
+    filename: string,
+    file: string,
+    entry: string,
+    checkImports = Boolean(ctx.editorActionSourceRoot),
+  ) {
+    if (checkImports && (await isAssetImported(scope, filename, file))) {
       return { status: 409, body: { error: 'The asset is still imported by a slide.' } };
     }
     try {
@@ -103,6 +127,127 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
     return { status: 200, body: { ok: true } };
   }
 
+  async function collectUsages(
+    scope: string,
+    filename: string,
+    file: string,
+    includeDraft: boolean,
+  ) {
+    const assetPath = scope === GLOBAL_SCOPE ? `@assets/${filename}` : `./assets/${filename}`;
+    const uses = new Map<string, AssetUse>();
+    for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
+      const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
+      if (!hasAssetImport(source, matches)) continue;
+      const revert = applyRevertAsset(source, matches);
+      const usage: AssetUsage = { slideId, count: findAssetUsages(source, matches) };
+      const served = revert.ok ? { before: source, after: revert.source } : undefined;
+      if (!served) usage.manual = true;
+      uses.set(slideId, { usage, served, saved: includeDraft ? undefined : served });
+    }
+    if (includeDraft) {
+      for await (const { slideId, source } of sources(scope)) {
+        const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
+        const use = uses.get(slideId);
+        if (use) {
+          const revert = applyRevertAsset(source, matches);
+          if (revert.ok) use.saved = { before: source, after: revert.source };
+        } else if (hasAssetImport(source, matches)) {
+          uses.set(slideId, { usage: { slideId, count: 0, manual: true } });
+        }
+      }
+      for (const use of uses.values()) {
+        if (!use.saved) use.usage.manual = true;
+      }
+    }
+    return Array.from(uses.values());
+  }
+
+  async function assetRemovalPlan(
+    scope: string,
+    filename: string,
+    file: string,
+    asset: { entry: string; target: string },
+  ) {
+    const stats = await fs
+      .stat(asset.target, { bigint: true })
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    if (!stats?.isFile()) return null;
+    const uses = await collectUsages(scope, filename, file, Boolean(ctx.editorActionSourceRoot));
+    const usages = uses.map((use) => use.usage);
+    const versions = uses
+      .map(({ usage, saved, served }) => [
+        usage.slideId,
+        slides.revision(usage.slideId, served?.before ?? ''),
+        slides.revision(usage.slideId, saved?.before ?? ''),
+      ])
+      .sort(([first], [second]) => first.localeCompare(second));
+    const fileIdentity = [stats.dev, stats.ino, stats.ctimeNs, stats.size].join(':');
+    const plan: AssetRemovalPlan = {
+      revision: editorSourceRevision(
+        JSON.stringify([asset.entry, asset.target, fileIdentity, versions]),
+      ),
+      usages,
+      totalCount: usages.reduce((total, usage) => total + usage.count, 0),
+    };
+    return { plan, uses };
+  }
+
+  async function applyRemoval(
+    scope: string,
+    filename: string,
+    file: string,
+    entry: string,
+    uses: AssetUse[],
+  ): Promise<{ status: number; body: AssetRemovalResult }> {
+    const changedSlides: string[] = [];
+    for (const {
+      usage: { slideId },
+      served,
+      saved,
+    } of uses) {
+      const sourceFile = slides.entry(slideId);
+      if (!sourceFile || !served || !saved) throw new Error('Incomplete asset removal plan');
+      try {
+        const receipt = await withFileLock(sourceFile, () =>
+          saveAssetRevert(
+            sourceFile,
+            saved,
+            served,
+            server.config.logger,
+            ctx.editorActionSourceRoot
+              ? (content) => slides.publishSaved(server, slideId, content)
+              : undefined,
+          ),
+        );
+        if (receipt.changed || (receipt.ok && served.before !== served.after))
+          changedSlides.push(slideId);
+        if (!receipt.ok) {
+          return {
+            status: 503,
+            body: { error: receipt.error, changedSlides, pendingPublication: slideId },
+          };
+        }
+      } catch (error) {
+        server.config.logger.error(
+          `[open-slide] Could not save the asset revert for ${slideId}: ${String(error)}`,
+        );
+        return {
+          status: 503,
+          body: { error: `Could not save the asset revert for ${slideId}.`, changedSlides },
+        };
+      }
+    }
+    try {
+      const removed = await removeAsset(scope, filename, file, entry, true);
+      return { status: removed.status, body: { ...removed.body, changedSlides } };
+    } catch (error) {
+      server.config.logger.error(`[open-slide] Could not remove ${filename}: ${String(error)}`);
+      return { status: 503, body: { error: 'Could not delete the asset file.', changedSlides } };
+    }
+  }
+
   server.middlewares.use('/__assets', async (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://local');
     const method = req.method ?? 'GET';
@@ -111,47 +256,59 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
       const listMatch = url.pathname.match(/^\/([^/]+)\/?$/);
       const fileMatch = url.pathname.match(/^\/([^/]+)\/([^/]+)$/);
       const usagesMatch = url.pathname.match(/^\/([^/]+)\/([^/]+)\/usages$/);
+      const removalMatch = url.pathname.match(/^\/([^/]+)\/([^/]+)\/removal$/);
 
-      if (usagesMatch && method === 'GET') {
-        const scope = usagesMatch[1];
-        const filename = decodeURIComponent(usagesMatch[2]);
+      if ((usagesMatch && method === 'GET') || (removalMatch && ['GET', 'POST'].includes(method))) {
+        const [, scope, encodedFilename] = (removalMatch ?? usagesMatch) as RegExpMatchArray;
+        const filename = decodeURIComponent(encodedFilename);
         if (!validateAssetName(filename)) return json(res, 400, { error: 'invalid path' });
-
-        const isGlobal = scope === GLOBAL_SCOPE;
-        const assetPath = isGlobal ? `@assets/${filename}` : `./assets/${filename}`;
-
-        if (!isGlobal && !SLIDE_ID_RE.test(scope)) {
+        if (scope !== GLOBAL_SCOPE && !SLIDE_ID_RE.test(scope)) {
           return json(res, 400, { error: 'invalid slideId' });
         }
         const file = resolveScopedAssetFile(ctx.slidesRoot, ctx.globalAssetsRoot, scope, filename);
         if (!file) return json(res, 400, { error: 'invalid path' });
-        if (!(await publicAsset(file))) return json(res, 404, { error: 'asset not found' });
-        const editor =
-          ctx.editorActionSourceRoot && (await ctx.authorizeEditorRequest?.(req)) === true;
-        const usages: Array<{ slideId: string; count: number; manual?: true }> = [];
-        for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
-          const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
-          if (!hasAssetImport(source, matches)) continue;
-          const count = findAssetUsages(source, matches);
-          const manual = !applyRevertAsset(source, matches).ok;
-          usages.push({ slideId, count, ...(manual ? { manual: true } : {}) });
+        if (!removalMatch) {
+          if (!(await publicAsset(file))) return json(res, 404, { error: 'asset not found' });
+          const editor = Boolean(
+            ctx.editorActionSourceRoot && (await ctx.authorizeEditorRequest?.(req)) === true,
+          );
+          const usages = (await collectUsages(scope, filename, file, editor)).map(
+            (use) => use.usage,
+          );
+          const totalCount = usages.reduce((total, { count }) => total + count, 0);
+          return json(res, 200, { usages, totalCount });
         }
-        if (editor) {
-          const pending = new Map(usages.map((usage) => [usage.slideId, usage]));
-          for await (const { slideId, source } of sources(scope)) {
-            const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
-            const usage = pending.get(slideId);
-            if (usage) {
-              if (!usage.manual && !applyRevertAsset(source, matches).ok) usage.manual = true;
-              pending.delete(slideId);
-            } else if (hasAssetImport(source, matches)) {
-              usages.push({ slideId, count: 0, manual: true });
-            }
+        res.setHeader('Cache-Control', 'private, no-store');
+        if (
+          method === 'GET' &&
+          ctx.editorActionSourceRoot &&
+          (await ctx.authorizeEditorRequest?.(req)) !== true
+        ) {
+          return json(res, 403, { error: 'Editor access required.' });
+        }
+        let revision: string | undefined;
+        if (method === 'POST') {
+          const requestCheck = validateMutationRequest(req, { requireJsonBody: true });
+          if (!requestCheck.ok)
+            return json(res, requestCheck.status, { error: requestCheck.error });
+          const body = (await readBody(req)) as { revision?: unknown } | null;
+          if (typeof body?.revision !== 'string' || !/^[a-f0-9]{64}$/.test(body.revision)) {
+            return json(res, 400, { error: 'missing removal revision' });
           }
-          for (const usage of pending.values()) usage.manual = true;
+          revision = body.revision;
         }
-        const totalCount = usages.reduce((total, { count }) => total + count, 0);
-        return json(res, 200, { usages, totalCount });
+        return await withSlideLifecycleLock(ctx.slidesRoot, async () => {
+          const asset = await publicAsset(file);
+          const removal = asset && (await assetRemovalPlan(scope, filename, file, asset));
+          if (!asset || !removal) return json(res, 404, { error: 'asset not found' });
+          const { plan, uses } = removal;
+          if (revision === undefined) return json(res, 200, plan);
+          if (plan.revision !== revision || plan.usages.some((usage) => usage.manual)) {
+            return json(res, 409, { error: 'The asset or its references have changed.', plan });
+          }
+          const result = await applyRemoval(scope, filename, file, asset.entry, uses);
+          return json(res, result.status, result.body);
+        });
       }
 
       if (listMatch && method === 'GET') {
@@ -310,9 +467,7 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
               url: `/__assets/${slideId}/${encodeURIComponent(filename)}`,
             });
           };
-          return ctx.editorActionSourceRoot
-            ? await withSlideLifecycleLock(ctx.slidesRoot, upload)
-            : await upload();
+          return await withSlideLifecycleLock(ctx.slidesRoot, upload);
         }
 
         if (method === 'PATCH') {
@@ -343,7 +498,7 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
               // OK
             }
 
-            if (await isAssetImported(slideId, filename, file)) {
+            if (ctx.editorActionSourceRoot && (await isAssetImported(slideId, filename, file))) {
               return json(res, 409, { error: 'The asset is still imported by a slide.' });
             }
             try {
@@ -356,9 +511,7 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
             }
             return json(res, 200, { ok: true, name: target });
           };
-          return ctx.editorActionSourceRoot
-            ? await withSlideLifecycleLock(ctx.slidesRoot, renameAsset)
-            : await renameAsset();
+          return await withSlideLifecycleLock(ctx.slidesRoot, renameAsset);
         }
 
         if (method === 'DELETE') {
@@ -371,9 +524,7 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
             if (!asset) return { status: 404, body: { error: 'asset not found' } };
             return removeAsset(slideId, filename, file, asset.entry);
           };
-          const result = ctx.editorActionSourceRoot
-            ? await withSlideLifecycleLock(ctx.slidesRoot, remove)
-            : await remove();
+          const result = await withSlideLifecycleLock(ctx.slidesRoot, remove);
           return json(res, result.status, result.body);
         }
       }

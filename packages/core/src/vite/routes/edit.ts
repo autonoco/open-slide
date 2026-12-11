@@ -8,6 +8,7 @@ import { applyRevertAsset, managedAssetImports } from '../../editing/revert-asse
 import { GLOBAL_SCOPE, resolveScopedAssetFile } from '../../files/assets.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
 import { matchManagedAssetImport, resolveManagedAssetImport } from '../asset-imports.ts';
+import { saveAssetRevert } from '../asset-revert.ts';
 import {
   actionOrigin,
   broadcastEditorActions,
@@ -259,7 +260,6 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
             : assetPath;
           const result = applyRevertAsset(source, matches);
           if (!result.ok) return json(res, result.status, { error: result.error });
-          const changed = result.source !== source;
           const served = sourceRoot ? await readPublished(slideId) : source;
           if (served === null) {
             return json(res, 409, {
@@ -272,18 +272,14 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
               error: 'Publish the manual asset changes on this slide before deleting the file.',
             });
           }
-          if (changed) await fs.writeFile(file, result.source, 'utf8');
-          if (sourceRoot && servedRevert.source !== served) {
-            if (!(await publishSaved(server, slideId, servedRevert.source))) {
-              return json(res, 503, {
-                error:
-                  'The asset revert is saved but could not be published. Retry before deleting the file.',
-                changed,
-                published: false,
-              });
-            }
-          }
-          return json(res, 200, { ok: true, changed });
+          const { ok, ...receipt } = await saveAssetRevert(
+            file,
+            { before: source, after: result.source },
+            { before: served, after: servedRevert.source },
+            server.config.logger,
+            sourceRoot ? (content) => publishSaved(server, slideId, content) : undefined,
+          );
+          return ok ? json(res, 200, { ok: true, ...receipt }) : json(res, 503, receipt);
         });
       }
 

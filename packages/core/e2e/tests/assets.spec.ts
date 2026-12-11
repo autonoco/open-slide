@@ -35,18 +35,26 @@ test.describe('asset manager', () => {
     const assetPath = `/__assets/@global/${ASSET}`;
     expect((await request.post(assetPath, { data: TINY_PNG })).ok()).toBe(true);
     const published = { slideId: 'alpha', count: 1 };
-    let checks = 0;
+    let confirmations = 0;
     let mutations = 0;
-    await page.route(`**${assetPath}/usages`, (route) =>
-      route.fulfill({
+    const revision = 'a'.repeat(64);
+    await page.route(`**${assetPath}/removal`, (route) => {
+      if (route.request().method() === 'GET') {
+        return route.fulfill({ json: { revision, usages: [published], totalCount: 1 } });
+      }
+      confirmations++;
+      expect(route.request().postDataJSON()).toEqual({ revision });
+      return route.fulfill({
+        status: 409,
         json: {
-          usages:
-            ++checks === 1
-              ? [published]
-              : [published, { slideId: 'draft', count: 0, manual: true }],
+          plan: {
+            revision: 'b'.repeat(64),
+            usages: [published, { slideId: 'draft', count: 0, manual: true }],
+            totalCount: 1,
+          },
         },
-      }),
-    );
+      });
+    });
     await page.route('**/__edit/revert-asset', (route) => {
       mutations++;
       return route.fulfill({ status: 409, json: { error: 'unexpected revert' } });
@@ -63,6 +71,7 @@ test.describe('asset manager', () => {
     const dialog = page.getByRole('dialog', { name: 'Delete asset' });
     await expect(dialog.getByText('draft', { exact: true })).toBeVisible();
     await expect(dialog.getByRole('button', { name: 'Delete & revert' })).toBeDisabled();
+    expect(confirmations).toBe(1);
     expect(mutations).toBe(0);
     expect((await request.get(assetPath)).ok()).toBe(true);
   });

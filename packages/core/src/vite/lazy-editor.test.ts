@@ -760,6 +760,81 @@ describe('lazy editor source and revisions', () => {
     await expect(readFile(file, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('checks the confirmed usage set before changing any slide during asset removal', async () => {
+    const directory = path.join(root, 'assets');
+    await mkdir(directory);
+    const file = path.join(directory, 'photo.png');
+    await writeFile(file, 'image');
+    const imported =
+      "import photo from '@assets/photo.png';\nexport default [() => <img src={photo} />];";
+    await writeFile(compiled, imported);
+    await writeFile(authoring, imported);
+    const route = '/__assets/@global/photo.png/removal';
+    const confirmation = await fetch(new URL(route, origin));
+    expect(confirmation.status).toBe(200);
+    const plan = await confirmation.json();
+    expect(plan.usages).toEqual([{ slideId, count: 1 }]);
+    expect((await jsonRequest('/__slides/example/duplicate', { newId: 'new-use' })).ok).toBe(true);
+    const refused = await jsonRequest(route, { revision: plan.revision });
+    expect(refused.status).toBe(409);
+    const { plan: current } = await refused.json();
+    expect(current.usages).toEqual(
+      expect.arrayContaining([
+        { slideId, count: 1 },
+        { slideId: 'new-use', count: 1 },
+      ]),
+    );
+    expect(await readFile(compiled, 'utf8')).toBe(imported);
+    expect(await readFile(authoring, 'utf8')).toBe(imported);
+    expect(await readFile(file, 'utf8')).toBe('image');
+    const removed = await jsonRequest(route, { revision: current.revision });
+    expect(removed.status).toBe(200);
+    expect(await readFile(compiled, 'utf8')).toContain('ImagePlaceholder');
+    expect(await readFile(path.join(root, 'compiled', 'new-use', 'index.tsx'), 'utf8')).toContain(
+      'ImagePlaceholder',
+    );
+    await expect(readFile(file, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('reports a saved asset revert whose publication must be retried before deletion', async () => {
+    const directory = path.join(root, 'assets');
+    await mkdir(directory);
+    const file = path.join(directory, 'photo.png');
+    await writeFile(file, 'image');
+    const imported =
+      "import photo from '@assets/photo.png';\nexport default [() => <img src={photo} />];";
+    await writeFile(compiled, imported);
+    await writeFile(authoring, imported);
+    const route = '/__assets/@global/photo.png/removal';
+    const getPlan = async () => (await fetch(new URL(route, origin))).json();
+    const plan = await getPlan();
+    const rename = fs.rename;
+    const failPublication = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === compiled) throw new Error('published directory unavailable');
+      return rename(from, to);
+    });
+    try {
+      const failed = await jsonRequest(route, { revision: plan.revision });
+      expect(failed.status).toBe(503);
+      await expect(failed.json()).resolves.toMatchObject({
+        changedSlides: [slideId],
+        pendingPublication: slideId,
+      });
+      expect(await readFile(authoring, 'utf8')).toContain('ImagePlaceholder');
+      expect(await readFile(compiled, 'utf8')).toBe(imported);
+      expect(await readFile(file, 'utf8')).toBe('image');
+    } finally {
+      failPublication.mockRestore();
+    }
+    const retry = await getPlan();
+    expect(retry.revision).not.toBe(plan.revision);
+    const removed = await jsonRequest(route, { revision: retry.revision });
+    expect(removed.status).toBe(200);
+    await expect(removed.json()).resolves.toMatchObject({ changedSlides: [slideId] });
+    expect(await readFile(compiled, 'utf8')).toContain('ImagePlaceholder');
+    await expect(readFile(file, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('reports draft asset-revert constraints only to an authorized editor', async () => {
     const dir = path.join(root, 'assets');
     await mkdir(dir);

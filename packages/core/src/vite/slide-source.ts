@@ -148,15 +148,9 @@ export function slideSource(
     const current = await readSlideSource(compiled);
     if (current === null) return false;
     if (current === source) return true;
-    const temp = `${compiled}.${randomUUID()}.tmp`;
-    try {
-      await fs.writeFile(temp, source, 'utf8');
-      await fs.rename(temp, compiled);
-      server.moduleGraph.onFileChange(normalizePath(compiled));
-      return true;
-    } finally {
-      await cleanup(server.config.logger, temp, false);
-    }
+    await replaceSlideSource(compiled, source, server.config.logger);
+    server.moduleGraph.onFileChange(normalizePath(compiled));
+    return true;
   }
 
   async function publishSaved(server: ViteDevServer, slideId: string, source: string) {
@@ -387,4 +381,14 @@ async function cleanup(logger: Logger, file: string, recursive: boolean) {
 
 export function withSlideLifecycleLock<T>(compiledRoot: string, action: () => Promise<T>) {
   return withFileLock(compiledRoot, action);
+}
+
+export async function replaceSlideSource(file: string, content: string, logger: Logger) {
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temp, content, 'utf8');
+    await fs.rename(temp, file);
+  } finally {
+    await cleanup(logger, temp, false);
+  }
 }
