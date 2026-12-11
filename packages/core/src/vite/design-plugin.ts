@@ -391,6 +391,9 @@ export function designPlugin(opts: DesignPluginOptions): Plugin {
             }
             return await withSlideLifecycleLock(slidesRoot, () =>
               withFileLock(file, async () => {
+                if (authoringRoot && (await slides.hasRetired(slideId))) {
+                  return json(res, 404, { error: 'slide not found' });
+                }
                 const source = await readSlideSource(file);
                 if (source === null) return json(res, 404, { error: 'slide not found' });
                 let design = defaultDesign;

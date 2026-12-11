@@ -261,6 +261,7 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     revision,
     readPublished,
     retirePublished,
+    hasRetired,
     retiredRevision,
     listRetiredSlideIds,
     removeRetired,

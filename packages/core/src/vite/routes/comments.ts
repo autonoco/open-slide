@@ -17,13 +17,7 @@ import {
 import { validateMutationRequest } from '../../http/request-guard.ts';
 import { withFileLock } from '../file-lock.ts';
 import { slideSource } from '../slide-source.ts';
-import {
-  type ApiContext,
-  json,
-  readBody,
-  readSlideSource,
-  resolveSlideEntryPath,
-} from './context.ts';
+import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
 
 // GET    /__comments        list markers for ?slideId=…
 // POST   /__comments/add    add marker { slideId, line, column?, text, hint?, rect?, page? }
@@ -52,15 +46,16 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
         const slideId = url.searchParams.get('slideId') ?? '';
         const file = slides.entry(slideId);
         if (!file) return json(res, 400, { error: 'invalid slideId' });
-        const source = await readSlideSource(file);
+        const editor =
+          ctx.editorActionSourceRoot && (await ctx.authorizeEditorRequest?.(req)) === true;
+        const source = editor ? await readSlideSource(file) : await slides.readPublished(slideId);
         if (source === null) return json(res, 404, { error: 'slide not found' });
         const markers = parseMarkers(source);
-        if (!ctx.editorActionSourceRoot || !markers.length) {
+        if (!editor || !markers.length) {
           return json(res, 200, { comments: resolveTargets(source, markers) });
         }
 
-        const compiledEntry = resolveSlideEntryPath(ctx, slideId);
-        const compiled = compiledEntry ? await readSlideSource(compiledEntry) : null;
+        const compiled = await slides.readPublished(slideId);
         const targetRevision = compiled === null ? undefined : slides.revision(slideId, compiled);
         const compiledMarkers =
           compiled === null ? [] : resolveTargets(compiled, parseMarkers(compiled));
@@ -89,6 +84,9 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
         }
 
         return await withFileLock(file, async () => {
+          if (ctx.editorActionSourceRoot && (await slides.hasRetired(slideId))) {
+            return json(res, 404, { error: 'slide not found' });
+          }
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
 
@@ -143,6 +141,9 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
           return json(res, 400, { error: 'missing text' });
         }
         return await withFileLock(file, async () => {
+          if (ctx.editorActionSourceRoot && (await slides.hasRetired(slideId))) {
+            return json(res, 404, { error: 'slide not found' });
+          }
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
           const next = updateMarkerNote(source, id, text);
@@ -165,6 +166,9 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
         if (!file) return json(res, 400, { error: 'invalid slideId' });
 
         return await withFileLock(file, async () => {
+          if (ctx.editorActionSourceRoot && (await slides.hasRetired(slideId))) {
+            return json(res, 404, { error: 'slide not found' });
+          }
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
 

@@ -74,6 +74,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     publishSaved,
     publishForResponse,
     staleChangeMessage,
+    hasRetired,
   } = slideSource(ctx.slidesRoot, sourceRoot);
   const withEditorLock = <T>(file: string, action: () => Promise<T>) => {
     const edit = () => withFileLock(file, action);
@@ -105,7 +106,9 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
         return next();
       }
       try {
+        if ((await ctx.authorizeEditorRequest?.(req)) !== true) return next();
         const stale = await withEditorLock(file, async () => {
+          if (await hasRetired(slideId)) return null;
           const source = await readSlideSource(file);
           if (source === null || (await publishSaved(server, slideId, source))) return null;
           const served = await readPublished(slideId);

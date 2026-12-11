@@ -126,7 +126,13 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
   }
 
   function onActions(update: EditorActions) {
-    if (!socket && update.editorClientId && update.editorClientId === nativeClientId) return;
+    if (!socket && update.editorClientId && update.editorClientId === nativeClientId) {
+      if (update.actions.length === 0) {
+        receipts.add(update);
+        remember(update, false);
+      }
+      return;
+    }
     remember(update, true);
   }
 

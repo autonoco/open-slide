@@ -10,11 +10,13 @@ import {
   EDITOR_ACTION_SOCKET_PATH,
   type EditorActionRelay,
 } from '../app/lib/editor-action-protocol.ts';
+import type { EditorRequestAuthorizer } from '../http/request-guard.ts';
 import { CACHE_DIR_ENV, isManagedCore } from '../supervision.ts';
 import { apiPlugin } from './api-plugin.ts';
 import { contentDigestPlugin } from './content-digest-plugin.ts';
 import { currentPlugin } from './current-plugin.ts';
 import { designPlugin } from './design-plugin.ts';
+import { editorAuthorizationPlugin } from './editor-authorization-plugin.ts';
 import { FS_DENY } from './fs-deny.ts';
 import { locTagsPlugin } from './loc-tags-plugin.ts';
 import { notesPlugin } from './notes-plugin.ts';
@@ -71,6 +73,11 @@ export type CreateViteConfigOptions = {
   editorActionBroadcasts?: boolean;
   editorActionSourceDir?: string;
   editorActionRelay?: EditorActionRelay;
+  /**
+   * Verify the host session's editor privileges before accessing saved source.
+   * Without authorization, split-source mode serves the published view and refuses edits.
+   */
+  authorizeEditorRequest?: EditorRequestAuthorizer;
 };
 
 export async function createViteConfig(opts: CreateViteConfigOptions): Promise<InlineConfig> {
@@ -120,6 +127,7 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
       tailwindcss(),
       openSlidePlugin({ userCwd, config, coreVersion: CORE_VERSION }),
       themesPlugin({ userCwd, config }),
+      ...(editorActionSourceDir ? [editorAuthorizationPlugin(opts.authorizeEditorRequest)] : []),
       designPlugin({ userCwd, slidesDir, editorActionSourceDir }),
       apiPlugin({
         userCwd,
@@ -130,6 +138,7 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
         editorActionBroadcasts,
         editorActionSourceDir,
         editorActionRelay,
+        authorizeEditorRequest: opts.authorizeEditorRequest,
       }),
       notesPlugin({
         userCwd,
@@ -137,6 +146,7 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
         editorActionBroadcasts,
         editorActionSourceDir,
         editorActionRelay,
+        authorizeEditorRequest: opts.authorizeEditorRequest,
       }),
       currentPlugin({ userCwd, slidesDir }),
       serverInfoPlugin({ userCwd }),

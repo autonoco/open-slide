@@ -34,19 +34,29 @@ test('a native save receipt advances the revision without replaying the author b
     const receipt: EditorActions = {
       slideId: 'example',
       editorClientId: clientId,
-      baseRevision: 'original',
+      baseRevision: 'first-notes-save',
       revision: 'saved',
-      sequence: 1,
+      sequence: 2,
       actions: [
         { kind: 'set-style', target: 'headline', key: 'color', before: 'red', value: 'blue' },
       ],
     };
+    receive({
+      slideId: 'example',
+      editorClientId: clientId,
+      baseRevision: 'original',
+      revision: 'first-notes-save',
+      sequence: 1,
+      actions: [],
+    });
+    const afterAbortedNotes = anchor.getAttribute('data-slide-edit-visible-revision');
     receive(receipt);
     const loopbackColor = preview.style.color;
     acknowledgeEditorActions(receipt, clientId);
     return {
       clientId,
       loopbackColor,
+      afterAbortedNotes,
       revision: anchor.getAttribute('data-slide-edit-visible-revision'),
       color: anchor.style.color,
       previewColor: preview.style.color,
@@ -55,6 +65,7 @@ test('a native save receipt advances the revision without replaying the author b
   expect(state.clientId).toMatch(/^[a-f0-9]{32}$/);
   expect(state).toMatchObject({
     loopbackColor: 'red',
+    afterAbortedNotes: 'first-notes-save',
     revision: 'saved',
     color: 'green',
     previewColor: 'blue',

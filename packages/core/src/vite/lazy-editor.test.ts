@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EditorActionRelay } from '../app/lib/editor-action-protocol.ts';
 import { pageLayoutOfSource } from '../editing/slide-ops.ts';
 import { foldersManifestPath, readManifest, writeManifest } from '../files/folders.ts';
+import type { EditorRequestAuthorizer } from '../http/request-guard.ts';
 import { createViteConfig } from './config.ts';
 import { editorSlideInstance, editorSourceRevision } from './editor-actions.ts';
 import * as fileLocks from './file-lock.ts';
@@ -40,6 +41,7 @@ let vite: ViteDevServer | undefined;
 let http: Server | undefined;
 let origin: string;
 const relay = vi.fn<EditorActionRelay>();
+const authorizeEditor = vi.fn<EditorRequestAuthorizer>();
 const editorClientId = 'a'.repeat(32);
 
 async function writeFixture(directory: string, id = slideId): Promise<string> {
@@ -85,7 +87,13 @@ async function startVite(
     base,
     editorActionBroadcasts = true,
     hostRelay = true,
-  }: { base?: string; editorActionBroadcasts?: boolean; hostRelay?: boolean } = {},
+    editorAuthorization = authorizeEditor,
+  }: {
+    base?: string;
+    editorActionBroadcasts?: boolean;
+    hostRelay?: boolean;
+    editorAuthorization?: EditorRequestAuthorizer | null;
+  } = {},
 ) {
   const config = await createViteConfig({
     userCwd: root,
@@ -94,6 +102,7 @@ async function startVite(
     editorActionBroadcasts,
     editorActionSourceDir,
     editorActionRelay: hostRelay ? relay : undefined,
+    authorizeEditorRequest: editorAuthorization ?? undefined,
   });
   const server = await createServer(
     mergeConfig(config, {
@@ -125,6 +134,7 @@ async function stopVite() {
 describe('lazy editor source and revisions', () => {
   beforeEach(async () => {
     relay.mockReset().mockResolvedValue(undefined);
+    authorizeEditor.mockReset().mockResolvedValue(true);
     root = await mkdtemp(path.join(tmpdir(), 'open-slide-lazy-editor-'));
     [compiled, authoring] = await Promise.all([
       writeFixture('compiled'),
@@ -160,7 +170,7 @@ describe('lazy editor source and revisions', () => {
     ).toHaveProperty('editorActionSourceRoot', path.join(root, 'compiled-authoring'));
   });
 
-  it('only publishes on a document open initiated by the user or the editor origin', async () => {
+  it('only publishes on a qualifying document open by an authorized editor', async () => {
     const saved = await jsonRequest(
       '/__notes',
       { index: 0, text: 'Pending source', editorClientId },
@@ -175,12 +185,46 @@ describe('lazy editor source and revisions', () => {
       await opened.text();
       expect(await readFile(compiled, 'utf8')).toBe(initial);
     }
+    authorizeEditor.mockResolvedValueOnce(false);
+    const viewer = await fetch(new URL('/s/example', origin), {
+      headers: { ...headers, 'sec-fetch-site': 'same-origin' },
+    });
+    expect(viewer.ok).toBe(true);
+    await viewer.text();
+    expect(await readFile(compiled, 'utf8')).toBe(initial);
     const opened = await fetch(new URL('/s/example', origin), {
       headers: { ...headers, 'sec-fetch-site': 'same-origin' },
     });
     expect(opened.ok).toBe(true);
     await opened.text();
     expect(await readFile(compiled, 'utf8')).toContain('Pending source');
+  });
+
+  it('serves published notes layout and refuses editor mutations without host authorization', async () => {
+    const draft = initial.replace(
+      'export default [Page];',
+      'const Other = () => null;\nexport default [Page, Other];',
+    );
+    await writeFile(authoring, draft);
+    const layout = () => fetch(new URL('/__notes?slideId=example', origin));
+    await expect((await layout()).json()).resolves.toEqual({ layout: pageLayoutOfSource(draft) });
+
+    await stopVite();
+    await startVite('authoring', { editorAuthorization: null });
+    await expect((await layout()).json()).resolves.toEqual({ layout: pageLayoutOfSource(initial) });
+    const design = await jsonRequest('/__DESIGN?slideId=example', { patch: {} }, 'PUT');
+    const edit = await jsonRequest('/__edit', { baseRevision: revisionOf(draft) });
+    const retry = await jsonRequest('/__slides/example/publish', { revision: revisionOf(draft) });
+    expect([design.status, edit.status, retry.status]).toEqual([403, 403, 403]);
+    const retired = await fetch(new URL('/__slides/retirements', origin));
+    expect(retired.status).toBe(403);
+    const viewer = await fetch(new URL('/s/example', origin), {
+      headers: { accept: 'text/html', 'sec-fetch-site': 'none' },
+    });
+    expect(viewer.ok).toBe(true);
+    await viewer.text();
+    expect(await readFile(compiled, 'utf8')).toBe(initial);
+    expect(await readFile(authoring, 'utf8')).toBe(draft);
   });
 
   it('keeps saved speaker notes when the next client opens the deck', async () => {
@@ -379,6 +423,11 @@ describe('lazy editor source and revisions', () => {
         body: 'upload while retired',
       });
       expect(upload.status).toBe(404);
+      const update = await jsonRequest('/__design?slideId=example', { patch: {} }, 'PUT');
+      const reset = await jsonRequest('/__design/reset?slideId=example', {});
+      const note = await jsonRequest('/__notes', { index: 0, text: 'Late note' }, 'PUT');
+      expect([update.status, reset.status, note.status]).toEqual([404, 404, 404]);
+      expect(await readFile(authoring, 'utf8')).toBe(initial);
       await mkdir(path.dirname(compiled));
       await writeFile(path.join(path.dirname(compiled), 'uncommitted.txt'), 'from an older server');
     } finally {
@@ -594,6 +643,9 @@ describe('lazy editor source and revisions', () => {
         method: 'DELETE',
       });
       expect(deletion.status).toBe(409);
+      await expect(deletion.json()).resolves.toEqual({
+        error: 'The asset is still imported by a slide.',
+      });
       expect(await readFile(path.join(directory, 'saved.png'), 'utf8')).toBe('image');
       expect(await readFile(compiled, 'utf8')).toBe(initial);
     },
@@ -640,6 +692,30 @@ describe('lazy editor source and revisions', () => {
     expect((await deleteAsset()).status).toBe(200);
     expect(await readFile(compiled, 'utf8')).toBe(await readFile(authoring, 'utf8'));
     await expect(readFile(assetFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('reports draft asset-revert constraints only to an authorized editor', async () => {
+    const dir = path.join(root, 'assets');
+    await mkdir(dir);
+    await writeFile(path.join(dir, 'icon.svg'), '<svg/>');
+    await writeFile(
+      compiled,
+      "import Icon from '@assets/icon.svg';\nexport default [() => <img src={Icon} />];",
+    );
+    await writeFile(
+      authoring,
+      "import Icon from '@assets/icon.svg';\nexport default [() => <Icon />];",
+    );
+    const usages = () => fetch(new URL('/__assets/@global/icon.svg/usages', origin));
+    authorizeEditor.mockResolvedValueOnce(false);
+    await expect((await usages()).json()).resolves.toEqual({
+      usages: [{ slideId, count: 1 }],
+      totalCount: 1,
+    });
+    await expect((await usages()).json()).resolves.toEqual({
+      usages: [{ slideId, count: 1, manual: true }],
+      totalCount: 1,
+    });
   });
 
   it.each(['photo.png?url', 'photo.png#preview'])(
@@ -1288,6 +1364,11 @@ describe('lazy editor source and revisions', () => {
       await expect(comments.json()).resolves.toMatchObject({
         comments: [{ note: 'Updated comment' }],
       });
+      const viewerUrl = new URL('/__comments?slideId=example', origin);
+      authorizeEditor.mockResolvedValueOnce(false);
+      const viewer = await fetch(viewerUrl);
+      expect(viewer.headers.get('cache-control')).toBe('private, no-store');
+      await expect(viewer.json()).resolves.toEqual({ comments: [] });
       await assertPending(await jsonRequest(`/__comments/${add.id}?slideId=example`, {}, 'DELETE'));
     } finally {
       spy.mockRestore();

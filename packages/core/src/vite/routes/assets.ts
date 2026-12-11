@@ -56,26 +56,25 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
     }
   }
 
-  async function importingCopy(scope: string, filename: string, file: string) {
-    if (!ctx.editorActionSourceRoot) return null;
+  async function isAssetImported(scope: string, filename: string, file: string) {
+    if (!ctx.editorActionSourceRoot) return false;
     const assetPath = scope === GLOBAL_SCOPE ? `@assets/${filename}` : `./assets/${filename}`;
     for await (const { slideId, source } of sources(scope)) {
       if (hasAssetImport(source, matchManagedAssetImport(ctx, slideId, assetPath, file))) {
-        return 'saved';
+        return true;
       }
     }
     for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
       if (hasAssetImport(source, matchManagedAssetImport(ctx, slideId, assetPath, file))) {
-        return 'served';
+        return true;
       }
     }
-    return null;
+    return false;
   }
 
   async function removeAsset(scope: string, filename: string, file: string) {
-    const usedBy = await importingCopy(scope, filename, file);
-    if (usedBy) {
-      return { status: 409, body: { error: `The asset is still imported by a ${usedBy} slide.` } };
+    if (await isAssetImported(scope, filename, file)) {
+      return { status: 409, body: { error: 'The asset is still imported by a slide.' } };
     }
     try {
       await fs.unlink(file);
@@ -110,12 +109,19 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         }
         const file = resolveScopedAssetFile(ctx.slidesRoot, ctx.globalAssetsRoot, scope, filename);
         if (!file) return json(res, 400, { error: 'invalid path' });
+        const editor =
+          ctx.editorActionSourceRoot && (await ctx.authorizeEditorRequest?.(req)) === true;
         const usages: Array<{ slideId: string; count: number; manual?: true }> = [];
         for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
           const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
           if (!hasAssetImport(source, matches)) continue;
           const count = findAssetUsages(source, matches);
-          const manual = !applyRevertAsset(source, matches).ok;
+          let manual = !applyRevertAsset(source, matches).ok;
+          const draft = editor && slides.entry(slideId);
+          if (!manual && draft) {
+            const saved = await withFileLock(draft, () => readSlideSource(draft));
+            manual = saved === null || !applyRevertAsset(saved, matches).ok;
+          }
           usages.push({ slideId, count, ...(manual ? { manual: true } : {}) });
         }
         const totalCount = usages.reduce((total, { count }) => total + count, 0);
@@ -300,9 +306,8 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
               // OK
             }
 
-            const usedBy = await importingCopy(slideId, filename, file);
-            if (usedBy) {
-              return json(res, 409, { error: `The asset is still imported by a ${usedBy} slide.` });
+            if (await isAssetImported(slideId, filename, file)) {
+              return json(res, 409, { error: 'The asset is still imported by a slide.' });
             }
             try {
               await fs.rename(file, dest);

@@ -4,8 +4,8 @@ import type { ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { Connect } from 'vite';
 import type { EditorActionRelay } from '../../app/lib/editor-action-protocol.ts';
-import { resolveSlideEntry } from '../../editing/slide-ops.ts';
 import { foldersManifestPath } from '../../files/folders.ts';
+import type { EditorRequestAuthorizer } from '../../http/request-guard.ts';
 
 export type ApiContext = {
   userCwd: string;
@@ -18,6 +18,7 @@ export type ApiContext = {
   editorActionBroadcasts: boolean;
   editorActionSourceRoot?: string;
   editorActionRelay?: EditorActionRelay;
+  authorizeEditorRequest?: EditorRequestAuthorizer;
 };
 
 export type ApiPluginOptions = {
@@ -29,6 +30,7 @@ export type ApiPluginOptions = {
   editorActionBroadcasts?: boolean;
   editorActionSourceDir?: string;
   editorActionRelay?: EditorActionRelay;
+  authorizeEditorRequest?: EditorRequestAuthorizer;
 };
 
 export function canonicalDirectory(directory: string): string {
@@ -85,6 +87,7 @@ export function makeContext(opts: ApiPluginOptions): ApiContext {
     editorActionBroadcasts: opts.editorActionBroadcasts ?? false,
     editorActionSourceRoot,
     editorActionRelay: opts.editorActionRelay,
+    authorizeEditorRequest: opts.authorizeEditorRequest,
   };
 }
 
@@ -128,10 +131,6 @@ export function json(res: ServerResponse, status: number, body: unknown) {
   res.statusCode = status;
   res.setHeader('content-type', 'application/json');
   res.end(JSON.stringify(body));
-}
-
-export function resolveSlideEntryPath(ctx: ApiContext, slideId: string): string | null {
-  return resolveSlideEntry(ctx.slidesRoot, slideId);
 }
 
 export async function readSlideSource(file: string): Promise<string | null> {

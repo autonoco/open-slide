@@ -454,6 +454,9 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             return { ok: true, source: updated };
           },
           publish(slideId),
+          async () => {
+            if (publication && (await source.hasRetired(slideId))) return 'The slide is offline.';
+          },
         );
         if (!result.ok) return json(res, result.status, { error: result.error });
         // The TSX edit lands through Vite's normal HMR pipeline, but the
