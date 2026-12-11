@@ -1478,6 +1478,77 @@ describe('lazy editor source and revisions', () => {
     }
   });
 
+  it('serializes a folder rename with retirement and rejects reassignment after deletion', async () => {
+    const slidesRoot = path.join(root, 'compiled');
+    const manifestPath = foldersManifestPath(slidesRoot);
+    const folder = {
+      id: 'f-00000001',
+      name: 'Original folder',
+      icon: { type: 'emoji', value: '📂' },
+    } as const;
+    await writeManifest(manifestPath, { folders: [folder], assignments: { [slideId]: folder.id } });
+    let signalWrite!: () => void;
+    const writing = new Promise<void>((resolve) => {
+      signalWrite = resolve;
+    });
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let signalDelete!: () => void;
+    const deleteQueued = new Promise<void>((resolve) => {
+      signalDelete = resolve;
+    });
+    let completedFolderWrite = false;
+    const write = fs.writeFile;
+    const writes = vi.spyOn(fs, 'writeFile').mockImplementation(async (file, data, options) => {
+      if (
+        file !== manifestPath ||
+        !String(data).includes('Updated folder') ||
+        completedFolderWrite
+      ) {
+        return write(file, data, options);
+      }
+      signalWrite();
+      await paused;
+      await write(file, data, options);
+      completedFolderWrite = true;
+    });
+    let watchingDeletion = false;
+    let earlyRetirement = false;
+    const lock = fileLocks.withFileLock;
+    const locks = vi.spyOn(fileLocks, 'withFileLock').mockImplementation((file, task) => {
+      if (!watchingDeletion || file !== slidesRoot) return lock(file, task);
+      const result = lock(file, () => {
+        earlyRetirement = !completedFolderWrite;
+        return task();
+      });
+      queueMicrotask(signalDelete);
+      return result;
+    });
+    try {
+      const rename = jsonRequest(`/__folders/${folder.id}`, { name: 'Updated folder' }, 'PATCH');
+      await writing;
+      watchingDeletion = true;
+      const deletion = jsonRequest('/__slides/example', {}, 'DELETE');
+      await deleteQueued;
+      release();
+      const [renamed, deleted] = await Promise.all([rename, deletion]);
+      expect([renamed.status, deleted.status]).toEqual([200, 200]);
+      expect(earlyRetirement).toBe(false);
+      const assign = await jsonRequest('/__folders/assign', { folderId: folder.id }, 'PUT');
+      expect(assign.status).toBe(404);
+      expect(await readManifest(manifestPath)).toEqual({
+        folders: [{ ...folder, name: 'Updated folder' }],
+        assignments: {},
+      });
+    } finally {
+      release();
+      locks.mockRestore();
+      writes.mockRestore();
+    }
+  });
+
   it('keeps a replacement retirement reserved until its folder assignment is cleared', async () => {
     const retired = path.join(root, 'compiled', '.open-slide-retired', slideId);
     const remove = fs.rm;

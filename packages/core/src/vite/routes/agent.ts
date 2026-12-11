@@ -36,6 +36,7 @@ import { isLoopbackRequest, validateMutationRequest } from '../../http/request-g
 import { SHUTDOWN_GRACE_MS } from '../../supervision.ts';
 import { invalidateSlidesModule } from '../open-slide-plugin.ts';
 import { recordWrite } from '../recent-writes.ts';
+import { withSlideLifecycleLock } from '../slide-source.ts';
 import { createAgentBroadcast } from './agent-events.ts';
 import { type ApiContext, BodyTooLargeError, json, readBody } from './context.ts';
 import { detectPackageManager } from './update.ts';
@@ -127,23 +128,26 @@ async function renamePlaceholderDeck(
   const desired = slugifyTitle(marked ?? '') || slugifyTitle(meta.title);
   if (!desired || UNTITLED_SLIDE_ID_RE.test(desired)) return;
 
-  // A new turn may have started while the file was read; it must not lose the
-  // folder it is writing into.
-  if (store.list().some((s) => s.slideId === slideId && s.status === 'running')) return;
-  // Once closing, the new name could reach the store after its last save.
-  if (closing()) return;
-  recordWrite(entry);
-  const renamed = await renameSlideDir(ctx.slidesRoot, slideId, desired);
-  if (!renamed.ok) return;
-  recordWrite(path.join(renamed.to, 'index.tsx'));
+  const renamed = await withSlideLifecycleLock(ctx.slidesRoot, async () => {
+    // A new turn may have started while the file was read or the lock was pending.
+    if (store.list().some((s) => s.slideId === slideId && s.status === 'running')) return;
+    // Once closing, the new name could reach the store after its last save.
+    if (closing()) return;
+    recordWrite(entry);
+    const result = await renameSlideDir(ctx.slidesRoot, slideId, desired);
+    if (!result.ok) return;
+    recordWrite(path.join(result.to, 'index.tsx'));
 
-  const manifest = await readManifest(ctx.manifestPath);
-  const folderId = manifest.assignments[slideId];
-  if (folderId) {
-    delete manifest.assignments[slideId];
-    manifest.assignments[renamed.slideId] = folderId;
-    await writeManifest(ctx.manifestPath, manifest);
-  }
+    const manifest = await readManifest(ctx.manifestPath);
+    const folderId = manifest.assignments[slideId];
+    if (folderId) {
+      delete manifest.assignments[slideId];
+      manifest.assignments[result.slideId] = folderId;
+      await writeManifest(ctx.manifestPath, manifest);
+    }
+    return result;
+  });
+  if (!renamed) return;
   for (const s of store.list()) {
     if (s.slideId === slideId) store.patch(s.id, { slideId: renamed.slideId });
   }
