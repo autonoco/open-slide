@@ -3,6 +3,7 @@ import { SLIDE_ID_RE } from '../../editing/slide-ops.ts';
 import {
   FOLDER_ID_RE,
   type Folder,
+  type FoldersManifest,
   newFolderId,
   readManifest,
   validateIcon,
@@ -11,6 +12,7 @@ import {
   writeManifest,
 } from '../../files/folders.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
+import { slideSource, withSlideLifecycleLock } from '../slide-source.ts';
 import { type ApiContext, json, readBody } from './context.ts';
 
 // GET    /__folders            list manifest
@@ -26,13 +28,20 @@ type AssignFolderBody = { slideId?: unknown; folderId?: unknown };
 type ReorderFoldersBody = { ids?: unknown };
 
 export function registerFolderRoutes(server: ViteDevServer, ctx: ApiContext): void {
+  const slides = slideSource(ctx.slidesRoot, ctx.editorActionSourceRoot);
+  const updateManifest = (update: (manifest: FoldersManifest) => Promise<void>) =>
+    withSlideLifecycleLock(ctx.slidesRoot, async () =>
+      update(await readManifest(ctx.manifestPath)),
+    );
+
   server.middlewares.use('/__folders', async (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://local');
     const method = req.method ?? 'GET';
 
     try {
       if (method === 'GET' && url.pathname === '/') {
-        const manifest = await readManifest(ctx.manifestPath);
+        const file = await (ctx.resolvePublicEditorPath?.(ctx.manifestPath) ?? ctx.manifestPath);
+        const manifest = file ? await readManifest(file) : { folders: [], assignments: {} };
         return json(res, 200, manifest);
       }
 
@@ -47,11 +56,12 @@ export function registerFolderRoutes(server: ViteDevServer, ctx: ApiContext): vo
         const icon = validateIcon(body.icon);
         if (!icon) return json(res, 400, { error: 'invalid icon' });
 
-        const manifest = await readManifest(ctx.manifestPath);
-        const folder: Folder = { id: newFolderId(), name, icon };
-        manifest.folders.push(folder);
-        await writeManifest(ctx.manifestPath, manifest);
-        return json(res, 200, folder);
+        return await updateManifest(async (manifest) => {
+          const folder: Folder = { id: newFolderId(), name, icon };
+          manifest.folders.push(folder);
+          await writeManifest(ctx.manifestPath, manifest);
+          return json(res, 200, folder);
+        });
       }
 
       if (method === 'PUT' && url.pathname === '/assign') {
@@ -73,17 +83,26 @@ export function registerFolderRoutes(server: ViteDevServer, ctx: ApiContext): vo
           return json(res, 400, { error: 'invalid folderId' });
         }
 
-        const manifest = await readManifest(ctx.manifestPath);
-        if (folderId && !manifest.folders.some((f) => f.id === folderId)) {
-          return json(res, 404, { error: 'folder not found' });
-        }
-        if (folderId === null) {
-          delete manifest.assignments[slideId];
-        } else {
-          manifest.assignments[slideId] = folderId;
-        }
-        await writeManifest(ctx.manifestPath, manifest);
-        return json(res, 200, { ok: true });
+        return await updateManifest(async (manifest) => {
+          if (folderId && !manifest.folders.some((f) => f.id === folderId)) {
+            return json(res, 404, { error: 'folder not found' });
+          }
+          const published = await slides.publishedSlideId(slideId);
+          if (
+            ctx.editorActionSourceRoot &&
+            folderId !== null &&
+            (!published || (await slides.readPublished(published)) === null)
+          ) {
+            return json(res, 404, { error: 'slide not found' });
+          }
+          const assignmentId = published ?? slideId;
+          for (const id of slides.publishedAssignmentKeys(assignmentId, manifest.assignments)) {
+            delete manifest.assignments[id];
+          }
+          if (folderId !== null) manifest.assignments[assignmentId] = folderId;
+          await writeManifest(ctx.manifestPath, manifest);
+          return json(res, 200, { ok: true });
+        });
       }
 
       if (method === 'PUT' && url.pathname === '/reorder') {
@@ -92,13 +111,14 @@ export function registerFolderRoutes(server: ViteDevServer, ctx: ApiContext): vo
           return json(res, requestCheck.status, { error: requestCheck.error });
         }
         const body = (await readBody(req)) as ReorderFoldersBody;
-        const manifest = await readManifest(ctx.manifestPath);
-        const ids = validateReorder(body.ids, manifest.folders);
-        if (!ids) return json(res, 400, { error: 'invalid ids' });
-        const byId = new Map(manifest.folders.map((f) => [f.id, f]));
-        manifest.folders = ids.map((id) => byId.get(id) as Folder);
-        await writeManifest(ctx.manifestPath, manifest);
-        return json(res, 200, { ok: true });
+        return await updateManifest(async (manifest) => {
+          const ids = validateReorder(body.ids, manifest.folders);
+          if (!ids) return json(res, 400, { error: 'invalid ids' });
+          const byId = new Map(manifest.folders.map((f) => [f.id, f]));
+          manifest.folders = ids.map((id) => byId.get(id) as Folder);
+          await writeManifest(ctx.manifestPath, manifest);
+          return json(res, 200, { ok: true });
+        });
       }
 
       const idMatch = url.pathname.match(/^\/([^/]+)$/);
@@ -112,22 +132,23 @@ export function registerFolderRoutes(server: ViteDevServer, ctx: ApiContext): vo
             return json(res, requestCheck.status, { error: requestCheck.error });
           }
           const body = (await readBody(req)) as PatchFolderBody;
-          const manifest = await readManifest(ctx.manifestPath);
-          const folder = manifest.folders.find((f) => f.id === id);
-          if (!folder) return json(res, 404, { error: 'folder not found' });
+          return await updateManifest(async (manifest) => {
+            const folder = manifest.folders.find((f) => f.id === id);
+            if (!folder) return json(res, 404, { error: 'folder not found' });
 
-          if (body.name !== undefined) {
-            const name = validateName(body.name);
-            if (!name) return json(res, 400, { error: 'invalid name' });
-            folder.name = name;
-          }
-          if (body.icon !== undefined) {
-            const icon = validateIcon(body.icon);
-            if (!icon) return json(res, 400, { error: 'invalid icon' });
-            folder.icon = icon;
-          }
-          await writeManifest(ctx.manifestPath, manifest);
-          return json(res, 200, folder);
+            if (body.name !== undefined) {
+              const name = validateName(body.name);
+              if (!name) return json(res, 400, { error: 'invalid name' });
+              folder.name = name;
+            }
+            if (body.icon !== undefined) {
+              const icon = validateIcon(body.icon);
+              if (!icon) return json(res, 400, { error: 'invalid icon' });
+              folder.icon = icon;
+            }
+            await writeManifest(ctx.manifestPath, manifest);
+            return json(res, 200, folder);
+          });
         }
 
         if (method === 'DELETE') {
@@ -135,17 +156,18 @@ export function registerFolderRoutes(server: ViteDevServer, ctx: ApiContext): vo
           if (!requestCheck.ok) {
             return json(res, requestCheck.status, { error: requestCheck.error });
           }
-          const manifest = await readManifest(ctx.manifestPath);
-          const before = manifest.folders.length;
-          manifest.folders = manifest.folders.filter((f) => f.id !== id);
-          if (manifest.folders.length === before) {
-            return json(res, 404, { error: 'folder not found' });
-          }
-          for (const [slideId, folderId] of Object.entries(manifest.assignments)) {
-            if (folderId === id) delete manifest.assignments[slideId];
-          }
-          await writeManifest(ctx.manifestPath, manifest);
-          return json(res, 200, { ok: true });
+          return await updateManifest(async (manifest) => {
+            const before = manifest.folders.length;
+            manifest.folders = manifest.folders.filter((f) => f.id !== id);
+            if (manifest.folders.length === before) {
+              return json(res, 404, { error: 'folder not found' });
+            }
+            for (const [slideId, folderId] of Object.entries(manifest.assignments)) {
+              if (folderId === id) delete manifest.assignments[slideId];
+            }
+            await writeManifest(ctx.manifestPath, manifest);
+            return json(res, 200, { ok: true });
+          });
         }
       }
 

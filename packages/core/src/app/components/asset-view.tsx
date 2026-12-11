@@ -57,16 +57,15 @@ import {
   filterAssets,
   sortAssets,
 } from '@/lib/asset-filter';
+import type { AssetRemovalPlan, AssetUsage } from '@/lib/asset-removal-protocol';
 import {
   type AssetEntry,
-  type AssetUsage,
   fetchFontAsFile,
   fetchSvgAsFile,
   GLOBAL_ASSET_SCOPE,
   type GoogleFontItem,
-  listAssetUsages,
+  getAssetRemovalPlan,
   renamedCopy,
-  revertAssetUsage,
   type SvglItem,
   searchGoogleFonts,
   searchSvgl,
@@ -174,8 +173,21 @@ export function AssetView({ slideId }: Props) {
   const [dragActive, setDragActive] = useState(false);
   const [conflict, setConflict] = useState<ConflictState | null>(null);
   const [preview, setPreview] = useState<AssetEntry | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState<AssetEntry | null>(null);
-  const [confirmDeleteUsages, setConfirmDeleteUsages] = useState<AssetUsage[] | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{
+    asset: AssetEntry;
+    scope: string;
+    plan: AssetRemovalPlan | null;
+  } | null>(null);
+  const removalInteraction = useRef({ scope: effectiveSlideId, version: 0 });
+  const [removalRequests, setRemovalRequests] = useState(0);
+  useEffect(() => {
+    const interaction = removalInteraction.current;
+    if (interaction.scope !== effectiveSlideId) {
+      removalInteraction.current = { scope: effectiveSlideId, version: interaction.version + 1 };
+      setPendingDelete(null);
+    }
+  }, [effectiveSlideId]);
+  const confirmDelete = pendingDelete?.scope === effectiveSlideId ? pendingDelete : null;
   const [renaming, setRenaming] = useState<string | null>(null);
   const [logoSearchOpen, setLogoSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -282,11 +294,64 @@ export function AssetView({ slideId }: Props) {
   }
 
   function prepareDelete(asset: AssetEntry) {
-    setConfirmDelete(asset);
-    setConfirmDeleteUsages(null);
-    listAssetUsages(effectiveSlideId, asset.name)
-      .then((usages) => setConfirmDeleteUsages(usages))
-      .catch(() => setConfirmDeleteUsages([]));
+    const interaction = ++removalInteraction.current.version;
+    const pending = { asset, scope: effectiveSlideId, plan: null };
+    setPendingDelete(pending);
+    getAssetRemovalPlan(effectiveSlideId, asset.name)
+      .then((plan) => {
+        setPendingDelete((current) => (current === pending ? { ...pending, plan } : current));
+      })
+      .catch((error) => {
+        setPendingDelete((current) => (current === pending ? null : current));
+        if (removalInteraction.current.version === interaction) toast.error(String(error));
+      });
+  }
+
+  function cancelRemoval() {
+    removalInteraction.current.version++;
+    setPendingDelete(null);
+  }
+
+  async function confirmRemoval() {
+    if (!confirmDelete?.plan || confirmDelete.plan.usages.some((usage) => usage.manual)) return;
+    const { asset, plan } = confirmDelete;
+    const interaction = ++removalInteraction.current.version;
+    setPendingDelete(null);
+    setRemovalRequests((count) => count + 1);
+    try {
+      const result = await remove(asset.name, plan.revision);
+      const updatedPlan = result.plan;
+      if (updatedPlan) {
+        setPendingDelete((current) =>
+          removalInteraction.current.version === interaction
+            ? (current ?? { ...confirmDelete, plan: updatedPlan })
+            : current,
+        );
+        if (!result.changedSlides?.length) return;
+      }
+      if (!result.ok) {
+        toast.error(result.error ?? format(t.asset.toastDeleteFailed, { status: result.status }), {
+          description:
+            result.changedSlides?.length && t.asset.toastDeletePartial
+              ? format(t.asset.toastDeletePartial, { slides: result.changedSlides.join(', ') })
+              : undefined,
+          action:
+            result.changedSlides?.length || result.pendingPublication
+              ? { label: t.asset.deleteMenuItem, onClick: () => prepareDelete(asset) }
+              : undefined,
+        });
+        return;
+      }
+      toast.success(
+        plan.totalCount > 0
+          ? format(t.asset.toastDeletedWithRevert, { name: asset.name, count: plan.totalCount })
+          : format(t.asset.toastDeleted, { name: asset.name }),
+      );
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setRemovalRequests((count) => count - 1);
+    }
   }
 
   if (!available) {
@@ -299,6 +364,7 @@ export function AssetView({ slideId }: Props) {
 
   return (
     <section
+      aria-busy={removalRequests > 0}
       aria-label={t.asset.sectionAria}
       className={cn('relative flex h-full flex-col bg-background')}
       onDragEnter={(e) => {
@@ -331,7 +397,13 @@ export function AssetView({ slideId }: Props) {
           {lockedToGlobal ? (
             <span className="eyebrow">{t.asset.eyebrow}</span>
           ) : (
-            <Tabs value={scope} onValueChange={(next) => setScope(next as Scope)}>
+            <Tabs
+              value={scope}
+              onValueChange={(next) => {
+                cancelRemoval();
+                setScope(next as Scope);
+              }}
+            >
               <TabsList>
                 <TabsTrigger value="slide">{t.asset.scopeSlide}</TabsTrigger>
                 <TabsTrigger value="global">{t.asset.scopeGlobal}</TabsTrigger>
@@ -599,43 +671,10 @@ export function AssetView({ slideId }: Props) {
 
       {confirmDelete && (
         <DeleteDialog
-          asset={confirmDelete}
-          usages={confirmDeleteUsages}
-          onCancel={() => {
-            setConfirmDelete(null);
-            setConfirmDeleteUsages(null);
-          }}
-          onConfirm={async () => {
-            const target = confirmDelete;
-            const usages = confirmDeleteUsages ?? [];
-            setConfirmDelete(null);
-            setConfirmDeleteUsages(null);
-            const assetPath =
-              scope === 'global' ? `@assets/${target.name}` : `./assets/${target.name}`;
-            for (const u of usages) {
-              const rev = await revertAssetUsage(u.slideId, assetPath);
-              if (!rev.ok) {
-                toast.error(format(t.asset.toastRevertFailed, { slideId: u.slideId }));
-                return;
-              }
-            }
-            const res = await remove(target.name);
-            if (!res.ok) {
-              toast.error(format(t.asset.toastDeleteFailed, { status: res.status }));
-              return;
-            }
-            const totalUsages = usages.reduce((acc, u) => acc + u.count, 0);
-            if (totalUsages > 0) {
-              toast.success(
-                format(t.asset.toastDeletedWithRevert, {
-                  name: target.name,
-                  count: totalUsages,
-                }),
-              );
-            } else {
-              toast.success(format(t.asset.toastDeleted, { name: target.name }));
-            }
-          }}
+          asset={confirmDelete.asset}
+          usages={confirmDelete.plan?.usages ?? null}
+          onCancel={cancelRemoval}
+          onConfirm={confirmRemoval}
         />
       )}
 
@@ -1269,6 +1308,7 @@ function DeleteDialog({
 }) {
   const t = useLocale();
   const inUse = (usages?.length ?? 0) > 0;
+  const manual = usages?.some((usage) => usage.manual);
   const totalUses = usages?.reduce((acc, u) => acc + u.count, 0) ?? 0;
   const slideCount = usages?.length ?? 0;
   const [descPrefix, descSuffix] = t.asset.deleteAssetDescription.split('{name}');
@@ -1278,7 +1318,9 @@ function DeleteDialog({
         <DialogHeader>
           <DialogTitle>{t.asset.deleteAssetTitle}</DialogTitle>
           <DialogDescription>
-            {inUse ? (
+            {manual ? (
+              t.asset.deleteAssetManualHint
+            ) : inUse ? (
               <>
                 {format(t.asset.deleteAssetInUseDescription, {
                   name: asset.name,
@@ -1301,7 +1343,7 @@ function DeleteDialog({
             {usages.map((u) => (
               <li key={u.slideId} className="flex items-center justify-between gap-3">
                 <span className="truncate">{u.slideId}</span>
-                <span className="text-muted-foreground">×{u.count}</span>
+                {u.count > 0 && <span className="text-muted-foreground">×{u.count}</span>}
               </li>
             ))}
           </ul>
@@ -1310,7 +1352,7 @@ function DeleteDialog({
           <Button variant="outline" onClick={onCancel}>
             {t.common.cancel}
           </Button>
-          <Button variant="destructive" onClick={onConfirm} disabled={usages === null}>
+          <Button variant="destructive" onClick={onConfirm} disabled={usages === null || manual}>
             {inUse ? t.asset.deleteAndRevert : t.common.delete}
           </Button>
         </DialogFooter>

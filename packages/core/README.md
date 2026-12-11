@@ -26,6 +26,10 @@ Once installed, the `open-slide` bin is available in the workspace:
 | `open-slide build` | Build a static site. Flags: `--out-dir <dir>` (defaults to `dist`). |
 | `open-slide preview` | Preview the production build. Flags: `-p, --port <port>`, `--host [host]`, `--open`. |
 
+### Hosted editor broadcasts
+
+Split-source hosts that configure `editorActionRelay` must verify editor access during the `/__editor-actions-socket` upgrade, using the same session and workspace policy as `authorizeEditorRequest`. Scope each relay room to one workspace and deck, and forward broadcasts only to authorized editors in that room. Keep the relay endpoint private to the host and match the browser's WebSocket origin before forwarding the upgrade. The browser checks `/__editor-actions-access` before connecting so viewers can continue using the published deck without a relay socket.
+
 ## Config
 
 Create `open-slide.config.ts` in the workspace root (all fields optional):

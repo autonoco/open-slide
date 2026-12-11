@@ -158,6 +158,8 @@ export const es: Locale = {
     assetsTab: 'Recursos',
     renameSlide: 'Renombrar presentación',
     loadingEyebrow: 'Cargando',
+    stalePublishedSlide:
+      'Se muestra la última versión publicada. Recarga para intentar abrir la versión guardada.',
     loadingAssetsEyebrow: 'Cargando recursos',
     emptyEyebrow: 'Vacía',
     nothingToShow: 'No hay nada que mostrar.',
@@ -485,6 +487,8 @@ export const es: Locale = {
     deleteAssetDescription:
       '¿Eliminar {name}? Las importaciones que hagan referencia a este archivo dejarán de funcionar.',
     deleteAssetInUseDescription: '{name} se usa en {count} lugar(es) de {slides} presentación(es).',
+    deleteAssetManualHint:
+      'Quita o reemplaza las referencias y las importaciones del recurso en las diapositivas indicadas antes de eliminar el archivo.',
     deleteAssetInUseHint: 'Al eliminarlo, esos usos volverán a ser marcadores de imagen.',
     deleteAndRevert: 'Eliminar y revertir',
     toastRevertFailed: 'No se pudo revertir el uso en {slideId}',
@@ -522,6 +526,7 @@ export const es: Locale = {
     toastRenameFailed: 'Error al renombrar ({status})',
     toastRenamed: 'Renombrado a {name}',
     toastDeleteFailed: 'Error al eliminar ({status})',
+    toastDeletePartial: 'Se guardaron los cambios en {slides}. El archivo sigue en la biblioteca.',
     toastDeleted: '{name} eliminado',
     toastDownloadFailed: 'No se pudo descargar el logo',
     toastFontDownloadFailed: 'No se pudo descargar la fuente',

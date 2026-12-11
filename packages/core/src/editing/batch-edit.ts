@@ -10,6 +10,7 @@ import {
 import { isStructureOp, pageRootOffset, planStructure, type StructureOp } from './structure-ops.ts';
 
 export type BatchEdit = {
+  editorTarget?: string;
   line?: number;
   column?: number;
   // Addresses the page's root JSX instead of a location; `insert-element` only.

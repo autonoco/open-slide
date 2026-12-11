@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import type { AssetRemovalPlan, AssetRemovalResult } from './asset-removal-protocol';
 import { changedSlideIds } from './slides';
 
 export const GLOBAL_ASSET_SCOPE = '@global';
@@ -46,29 +48,23 @@ async function renameAsset(slideId: string, from: string, to: string): Promise<R
   });
 }
 
-async function deleteAsset(slideId: string, name: string): Promise<Response> {
-  return fetch(`/__assets/${slideId}/${encodeURIComponent(name)}`, { method: 'DELETE' });
-}
-
-export type AssetUsage = { slideId: string; count: number };
-
-export async function listAssetUsages(slideId: string, name: string): Promise<AssetUsage[]> {
-  const res = await fetch(`/__assets/${slideId}/${encodeURIComponent(name)}/usages`);
-  if (!res.ok) return [];
-  const data = (await res.json().catch(() => null)) as { usages?: AssetUsage[] } | null;
-  return data?.usages ?? [];
-}
-
-export async function revertAssetUsage(
+export async function getAssetRemovalPlan(
   slideId: string,
-  assetPath: string,
-): Promise<{ ok: boolean; status: number }> {
-  const res = await fetch('/__edit/revert-asset', {
+  name: string,
+): Promise<AssetRemovalPlan> {
+  const res = await fetch(`/__assets/${slideId}/${encodeURIComponent(name)}/removal`);
+  if (!res.ok) throw new Error(`GET asset removal plan failed (${res.status})`);
+  return (await res.json()) as AssetRemovalPlan;
+}
+
+async function confirmAssetRemoval(slideId: string, name: string, revision: string) {
+  const res = await fetch(`/__assets/${slideId}/${encodeURIComponent(name)}/removal`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ slideId, assetPath }),
+    body: JSON.stringify({ revision }),
   });
-  return { ok: res.ok, status: res.status };
+  const result = (await res.json().catch(() => ({}))) as AssetRemovalResult;
+  return { ...result, ok: res.ok, status: res.status };
 }
 
 export async function uploadWithAutoRename(
@@ -198,41 +194,51 @@ export type UseAssetsResult = {
   available: boolean;
   upload: (file: File, opts?: UploadOptions) => Promise<{ ok: boolean; status: number }>;
   rename: (from: string, to: string) => Promise<{ ok: boolean; status: number }>;
-  remove: (name: string) => Promise<{ ok: boolean; status: number }>;
+  remove: (
+    name: string,
+    revision: string,
+  ) => Promise<AssetRemovalResult & { ok: boolean; status: number }>;
   refresh: () => Promise<void>;
 };
 
+const EMPTY_ASSETS: AssetEntry[] = [];
 const NOOP_RESULT = { ok: false, status: 0 } as const;
 
 export function useAssets(slideId: string): UseAssetsResult {
   const available = import.meta.env.DEV;
-  const [assets, setAssets] = useState<AssetEntry[]>([]);
-  const [loading, setLoading] = useState(available);
+  const [snapshot, setSnapshot] = useState<{ scope: string; assets: AssetEntry[] } | null>(null);
+  const activeScope = useRef<{ id: string; request: number } | null>(null);
+  const assets = snapshot?.scope === slideId ? snapshot.assets : EMPTY_ASSETS;
+  const loading = available && snapshot?.scope !== slideId;
 
   const refresh = useCallback(async () => {
-    if (!available) return;
-    const next = await listAssets(slideId);
-    setAssets(next);
+    const scope = activeScope.current;
+    if (!scope || scope.id !== slideId) return;
+    const request = ++scope.request;
+    try {
+      const next = await listAssets(slideId);
+      if (activeScope.current === scope && scope.request === request) {
+        setSnapshot({ scope: slideId, assets: next });
+      }
+    } catch (error) {
+      if (activeScope.current === scope && scope.request === request) {
+        setSnapshot((previous) =>
+          previous?.scope === slideId ? previous : { scope: slideId, assets: [] },
+        );
+      }
+      throw error;
+    }
   }, [slideId]);
 
   useEffect(() => {
     if (!available) return;
-    let cancelled = false;
-    setLoading(true);
-    listAssets(slideId)
-      .then((next) => {
-        if (!cancelled) {
-          setAssets(next);
-          setLoading(false);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setLoading(false);
-      });
+    activeScope.current = { id: slideId, request: 0 };
+    setSnapshot(null);
+    refresh().catch(() => {});
     return () => {
-      cancelled = true;
+      activeScope.current = null;
     };
-  }, [slideId]);
+  }, [slideId, refresh]);
 
   useEffect(() => {
     if (!available || !import.meta.hot) return;
@@ -247,42 +253,53 @@ export function useAssets(slideId: string): UseAssetsResult {
         refresh().catch(() => {});
       }
     };
+    const bundledHandler = (event: Event) => slideHandler((event as CustomEvent<unknown>).detail);
+    window.addEventListener('open-slide:bundled-slide-changed', bundledHandler);
     import.meta.hot.on('open-slide:assets-changed', assetHandler);
     import.meta.hot.on('open-slide:slide-changed', slideHandler);
     return () => {
+      window.removeEventListener('open-slide:bundled-slide-changed', bundledHandler);
       import.meta.hot?.off('open-slide:assets-changed', assetHandler);
       import.meta.hot?.off('open-slide:slide-changed', slideHandler);
     };
   }, [slideId, refresh]);
 
+  const refreshAfterMutation = useCallback(async () => {
+    try {
+      await refresh();
+    } catch (error) {
+      toast.warning(String(error));
+    }
+  }, [refresh]);
+
   const upload = useCallback(
     async (file: File, opts?: UploadOptions) => {
       if (!available) return NOOP_RESULT;
       const res = await uploadAsset(slideId, file, opts);
-      if (res.ok) await refresh();
+      if (res.ok) await refreshAfterMutation();
       return { ok: res.ok, status: res.status };
     },
-    [slideId, refresh],
+    [slideId, refreshAfterMutation],
   );
 
   const rename = useCallback(
     async (from: string, to: string) => {
       if (!available) return NOOP_RESULT;
       const res = await renameAsset(slideId, from, to);
-      if (res.ok) await refresh();
+      if (res.ok) await refreshAfterMutation();
       return { ok: res.ok, status: res.status };
     },
-    [slideId, refresh],
+    [slideId, refreshAfterMutation],
   );
 
   const remove = useCallback(
-    async (name: string) => {
+    async (name: string, revision: string) => {
       if (!available) return NOOP_RESULT;
-      const res = await deleteAsset(slideId, name);
-      if (res.ok) await refresh();
-      return { ok: res.ok, status: res.status };
+      const result = await confirmAssetRemoval(slideId, name, revision);
+      if (result.ok) await refreshAfterMutation();
+      return result;
     },
-    [slideId, refresh],
+    [slideId, refreshAfterMutation],
   );
 
   return { assets, loading, available, upload, rename, remove, refresh };

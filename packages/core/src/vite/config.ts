@@ -5,12 +5,19 @@ import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fg from 'fast-glob';
-import type { InlineConfig } from 'vite';
+import { type InlineConfig, normalizePath } from 'vite';
+import {
+  EDITOR_ACTION_SOCKET_PATH,
+  type EditorActionRelay,
+} from '../app/lib/editor-action-protocol.ts';
+import type { EditorRequestAuthorizer } from '../http/request-guard.ts';
 import { CACHE_DIR_ENV, isManagedCore } from '../supervision.ts';
 import { apiPlugin } from './api-plugin.ts';
 import { contentDigestPlugin } from './content-digest-plugin.ts';
 import { currentPlugin } from './current-plugin.ts';
 import { designPlugin } from './design-plugin.ts';
+import { editorAuthorizationPlugin } from './editor-authorization-plugin.ts';
+import { editorSourceBoundary } from './editor-source-boundary.ts';
 import { FS_DENY } from './fs-deny.ts';
 import { locTagsPlugin } from './loc-tags-plugin.ts';
 import { notesPlugin } from './notes-plugin.ts';
@@ -63,6 +70,19 @@ export type CreateViteConfigOptions = {
   userCwd: string;
   config?: OpenSlideConfig;
   mode?: 'serve' | 'build';
+  bundledDev?: boolean;
+  editorActionBroadcasts?: boolean;
+  editorActionSourceDir?: string;
+  /**
+   * The host must authorize editor sessions on socket upgrade and scope the relay
+   * to the same deck and workspace. This callback can deliver unpublished edits.
+   */
+  editorActionRelay?: EditorActionRelay;
+  /**
+   * Verify the host session's editor privileges before accessing saved source.
+   * Without authorization, split-source mode serves the published view and refuses edits.
+   */
+  authorizeEditorRequest?: EditorRequestAuthorizer;
 };
 
 export async function createViteConfig(opts: CreateViteConfigOptions): Promise<InlineConfig> {
@@ -75,31 +95,73 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
   const slidesPattern = fg.convertPathToPattern(slidesAbs);
   const themesAbs = path.resolve(userCwd, themesDir);
   const assetsAbs = path.resolve(userCwd, assetsDir);
+  const bundledDev = opts.mode === 'serve' && opts.bundledDev === true;
+  const editorActionBroadcasts = opts.mode === 'serve' && opts.editorActionBroadcasts === true;
+  const editorActionSourceDir = editorActionBroadcasts ? opts.editorActionSourceDir : undefined;
+  const protectedSource =
+    opts.editorActionSourceDir && path.resolve(userCwd, opts.editorActionSourceDir);
+  const sourceBoundary = protectedSource ? editorSourceBoundary(protectedSource) : undefined;
+  sourceBoundary?.requireSeparateDirectory(slidesAbs, 'Vite output');
+  sourceBoundary?.requireSeparateDirectory(assetsAbs, 'public assets');
+  sourceBoundary?.requireSeparateDirectory(themesAbs, 'public themes');
+  const resolvePublicEditorPath = sourceBoundary?.resolvePublicPath;
+  const authoringDeny =
+    sourceBoundary?.directories.map((directory) => `${fg.convertPathToPattern(directory)}/**`) ??
+    [];
+  const editorActionRelay = editorActionBroadcasts ? opts.editorActionRelay : undefined;
+  const slideEntry = new RegExp(
+    `^${normalizePath(slidesAbs).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/[^/]+/index\\.[jt]sx?$`,
+  );
 
   return {
     // A managed host addresses every tab from the server root.
     base: isManagedCore() ? '/' : (config.base ?? '/'),
     root: APP_ROOT,
+    publicDir: sourceBoundary ? false : undefined,
     configFile: false,
     envDir: userCwd,
+    experimental: { bundledDev },
+    define: {
+      'import.meta.env.VITE_OPEN_SLIDE_EDITOR_ACTION_SOCKET': JSON.stringify(
+        editorActionRelay ? EDITOR_ACTION_SOCKET_PATH : '',
+      ),
+      'import.meta.env.VITE_OPEN_SLIDE_EDITOR_ACTION_EDITOR_ONLY': JSON.stringify(
+        Boolean(editorActionRelay && editorActionSourceDir),
+      ),
+    },
     plugins: [
       // First, so its middleware sees every response the other plugins send.
       contentDigestPlugin(),
-      publishedPreviewsPlugin(path.join(slidesAbs, '.documents')),
-      locTagsPlugin({ userCwd, slidesDir }),
-      react(),
+      publishedPreviewsPlugin(path.join(slidesAbs, '.documents'), resolvePublicEditorPath),
+      locTagsPlugin({ userCwd, slidesDir, editorActionBroadcasts }),
+      // Slide entries have their own HMR boundary because they export both pages and metadata.
+      react(bundledDev ? { exclude: [/\/node_modules\//, slideEntry] } : undefined),
       tailwindcss(),
-      openSlidePlugin({ userCwd, config, coreVersion: CORE_VERSION }),
-      themesPlugin({ userCwd, config }),
-      designPlugin({ userCwd }),
+      openSlidePlugin({ userCwd, config, coreVersion: CORE_VERSION, resolvePublicEditorPath }),
+      themesPlugin({ userCwd, config, resolvePublicEditorPath }),
+      ...(editorActionSourceDir ? [editorAuthorizationPlugin(opts.authorizeEditorRequest)] : []),
+      designPlugin({ userCwd, slidesDir, editorActionSourceDir, resolvePublicEditorPath }),
       apiPlugin({
         userCwd,
         slidesDir,
         assetsDir,
         coreVersion: CORE_VERSION,
         agentEnabled: config.agent?.enabled ?? true,
+        editorActionBroadcasts,
+        editorActionSourceDir,
+        editorActionRelay,
+        authorizeEditorRequest: opts.authorizeEditorRequest,
+        resolvePublicEditorPath,
       }),
-      notesPlugin({ userCwd, slidesDir }),
+      notesPlugin({
+        userCwd,
+        slidesDir,
+        editorActionBroadcasts,
+        editorActionSourceDir,
+        editorActionRelay,
+        authorizeEditorRequest: opts.authorizeEditorRequest,
+        resolvePublicEditorPath,
+      }),
       currentPlugin({ userCwd, slidesDir }),
       serverInfoPlugin({ userCwd }),
     ],
@@ -176,7 +238,7 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
       ...(config.allowedHosts !== undefined ? { allowedHosts: config.allowedHosts } : {}),
       fs: {
         allow: [APP_ROOT, ...RUNTIME_ASSET_ROOTS, userCwd, slidesAbs, themesAbs, assetsAbs],
-        deny: FS_DENY,
+        deny: [...FS_DENY, ...authoringDeny],
       },
     },
     build: {

@@ -14,11 +14,29 @@ async function slideIdTaken(root: string, slideId: string): Promise<boolean> {
   let names: string[];
   try {
     names = await fs.readdir(root);
-  } catch {
-    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
   }
   const want = slideId.toLowerCase();
   return names.some((name) => name.toLowerCase() === want);
+}
+
+export type SlideDirectoryPublication = {
+  reservedRoots: readonly string[];
+  install: (slideId: string, populate: (directory: string) => Promise<void>) => Promise<void>;
+};
+
+async function isReservedSlideId(
+  root: string,
+  slideId: string,
+  publication?: SlideDirectoryPublication,
+): Promise<boolean> {
+  if (await slideIdTaken(root, slideId)) return true;
+  for (const reserved of publication?.reservedRoots ?? []) {
+    if (await slideIdTaken(reserved, slideId)) return true;
+  }
+  return false;
 }
 
 const slidesRootQueues = new Map<string, Promise<unknown>>();
@@ -137,15 +155,21 @@ export function duplicateSlideDir(
   slidesRoot: string,
   slideId: string,
   desiredId?: string,
+  authoringSource?: string,
+  publication?: SlideDirectoryPublication,
 ): Promise<DuplicateResult> {
   const root = path.resolve(slidesRoot);
-  return withSlidesRootLock(root, () => duplicateSlideDirLocked(root, slideId, desiredId));
+  return withSlidesRootLock(root, () =>
+    duplicateSlideDirLocked(root, slideId, desiredId, authoringSource, publication),
+  );
 }
 
 async function duplicateSlideDirLocked(
   root: string,
   slideId: string,
   desiredId?: string,
+  authoringSource?: string,
+  publication?: SlideDirectoryPublication,
 ): Promise<DuplicateResult> {
   if (!SLIDE_ID_RE.test(slideId)) return { ok: false, status: 400, error: 'invalid slideId' };
 
@@ -168,14 +192,14 @@ async function duplicateSlideDirLocked(
     if (!dstDir.startsWith(root + path.sep)) {
       return { ok: false, status: 400, error: 'invalid newId' };
     }
-    if (await slideIdTaken(root, newId)) {
+    if (await isReservedSlideId(root, newId, publication)) {
       return { ok: false, status: 409, error: 'slide already exists' };
     }
   } else {
     let suffix = 1;
     while (true) {
       newId = suffix === 1 ? `${slideId}-copy` : `${slideId}-copy-${suffix}`;
-      if (await slideIdTaken(root, newId)) {
+      if (await isReservedSlideId(root, newId, publication)) {
         suffix++;
         continue;
       }
@@ -191,7 +215,7 @@ async function duplicateSlideDirLocked(
   const srcEntry = path.join(srcDir, 'index.tsx');
   let copiedEntrySource: string;
   try {
-    const source = await fs.readFile(srcEntry, 'utf8');
+    const source = authoringSource ?? (await fs.readFile(srcEntry, 'utf8'));
     const metaTitle = readMetaTitleInSource(source);
     if (metaTitle.kind === 'unsupported') {
       return { ok: false, status: 422, error: 'could not update copied slide title' };
@@ -207,11 +231,15 @@ async function duplicateSlideDirLocked(
   }
 
   try {
-    await fs.cp(srcDir, dstDir, { recursive: true, errorOnExist: true, force: false });
-    await fs.writeFile(path.join(dstDir, 'index.tsx'), copiedEntrySource, 'utf8');
+    const populate = async (directory: string) => {
+      await fs.cp(srcDir, directory, { recursive: true, errorOnExist: true, force: false });
+      await fs.writeFile(path.join(directory, 'index.tsx'), copiedEntrySource, 'utf8');
+    };
+    if (publication) await publication.install(newId, populate);
+    else await populate(dstDir);
     return { ok: true, slideId: newId };
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+    if (['EEXIST', 'ENOTEMPTY'].includes((err as NodeJS.ErrnoException).code ?? '')) {
       return { ok: false, status: 409, error: 'slide already exists' };
     }
     return { ok: false, status: 500, error: String((err as Error).message ?? err) };
@@ -233,6 +261,7 @@ export default [Blank] satisfies Page[];
 
 export async function createBlankSlideDir(
   slidesRoot: string,
+  publication?: SlideDirectoryPublication,
 ): Promise<
   { ok: true; slideId: string; file: string } | { ok: false; status: number; error: string }
 > {
@@ -240,17 +269,24 @@ export async function createBlankSlideDir(
   await fs.mkdir(root, { recursive: true });
   for (let suffix = 1; suffix < 1000; suffix++) {
     const slideId = suffix === 1 ? 'untitled' : `untitled-${suffix}`;
-    if (await slideIdTaken(root, slideId)) continue;
+    if (await isReservedSlideId(root, slideId, publication)) continue;
     const dir = path.join(root, slideId);
+    const populate = async (directory: string) => {
+      await fs.mkdir(directory);
+      await fs.writeFile(
+        path.join(directory, 'index.tsx'),
+        blankSlideSource(new Date().toISOString()),
+        'utf8',
+      );
+    };
     try {
-      await fs.mkdir(dir);
+      if (publication) await publication.install(slideId, populate);
+      else await populate(dir);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      if (['EEXIST', 'ENOTEMPTY'].includes((err as NodeJS.ErrnoException).code ?? '')) continue;
       return { ok: false, status: 500, error: String((err as Error).message ?? err) };
     }
-    const file = path.join(dir, 'index.tsx');
-    await fs.writeFile(file, blankSlideSource(new Date().toISOString()), 'utf8');
-    return { ok: true, slideId, file };
+    return { ok: true, slideId, file: path.join(dir, 'index.tsx') };
   }
   return { ok: false, status: 409, error: 'no free slide id' };
 }
@@ -380,11 +416,15 @@ export function updateMetaTitleInSource(source: string, title: string): string |
 }
 
 type ArrayElementRange = { start: number; end: number };
+const PAGE_ORDER_MARKER = /^ @open-slide-page-order ([0-9a-f-]{36})$/;
 
-function findDefaultExportArray(
-  source: string,
-): { elements: ArrayElementRange[]; arrayStart: number; arrayEnd: number } | null {
-  let ast: unknown;
+function findDefaultExportArray(source: string): {
+  elements: ArrayElementRange[];
+  arrayStart: number;
+  arrayEnd: number;
+  orderMarker?: { id: string; start: number; end: number };
+} | null {
+  let ast: ReturnType<typeof babelParse>;
   try {
     ast = babelParse(source, {
       sourceType: 'module',
@@ -394,25 +434,40 @@ function findDefaultExportArray(
   } catch {
     return null;
   }
-  const body = (ast as { program?: { body?: Array<Record<string, unknown>> } }).program?.body ?? [];
-  for (const node of body) {
-    if (node.type !== 'ExportDefaultDeclaration') continue;
-    let inner = node.declaration as Record<string, unknown> | undefined;
-    while (inner && (inner.type === 'TSAsExpression' || inner.type === 'TSSatisfiesExpression')) {
-      inner = inner.expression as Record<string, unknown> | undefined;
+  let orderMarker: { id: string; start: number; end: number } | undefined;
+  for (const comment of ast.comments ?? []) {
+    if (comment.type !== 'CommentLine' || comment.start == null || comment.end == null) continue;
+    const id = PAGE_ORDER_MARKER.exec(comment.value)?.[1];
+    if (id) {
+      orderMarker = { id, start: comment.start, end: comment.end };
+      break;
     }
-    if (inner?.type !== 'ArrayExpression') return null;
-    const arrayStart = inner.start as number;
-    const arrayEnd = inner.end as number;
-    const rawElements = (inner.elements as Array<Record<string, unknown> | null>) ?? [];
+  }
+  for (const node of ast.program.body) {
+    if (node.type !== 'ExportDefaultDeclaration') continue;
+    let inner = node.declaration;
+    while (inner.type === 'TSAsExpression' || inner.type === 'TSSatisfiesExpression') {
+      inner = inner.expression;
+    }
+    if (inner.type !== 'ArrayExpression' || inner.start == null || inner.end == null) return null;
+    const arrayStart = inner.start;
+    const arrayEnd = inner.end;
+    const rawElements = inner.elements;
     const elements: ArrayElementRange[] = [];
     for (const el of rawElements) {
       if (!el || typeof el.start !== 'number' || typeof el.end !== 'number') return null;
       elements.push({ start: el.start as number, end: el.end as number });
     }
-    return { elements, arrayStart, arrayEnd };
+    return { elements, arrayStart, arrayEnd, orderMarker };
   }
   return null;
+}
+
+export function markPageOrder(source: string, id: string): string {
+  const old = findDefaultExportArray(source)?.orderMarker;
+  const marker = `// @open-slide-page-order ${id}`;
+  if (old) return source.slice(0, old.start) + marker + source.slice(old.end);
+  return `${source}${source.endsWith('\n') ? '' : '\n'}${marker}\n`;
 }
 
 // Notes are stored by page index, so a save names the page list it was made
@@ -420,7 +475,10 @@ function findDefaultExportArray(
 export function pageLayoutOfSource(source: string): string {
   const found = findDefaultExportArray(source);
   const pages = found ? found.elements.map((el) => source.slice(el.start, el.end)) : null;
-  return createHash('sha1').update(JSON.stringify(pages)).digest('hex').slice(0, 16);
+  return createHash('sha1')
+    .update(JSON.stringify([pages, found?.orderMarker?.id]))
+    .digest('hex')
+    .slice(0, 16);
 }
 
 /**
