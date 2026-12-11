@@ -11,6 +11,7 @@ export type Bucket = {
   line: number;
   column: number;
   sourceRevision?: string;
+  savedTarget?: { id: string; revision: string };
   styleOps: Map<string, Sequenced<StyleOp>>;
   // Text edits are scoped per DOM instance: a reused component renders
   // the same JSX `<h2>{title}</h2>` at multiple call sites with the same

@@ -181,3 +181,72 @@ test('warns when opening the last published slide after a refresh failure', asyn
   await expect(editorCanvas(page).getByText('Editable headline', { exact: true })).toBeVisible();
   await expect(warning).toHaveCount(0);
 });
+
+test('a newer style edit survives its own save and follows the rebuilt target', async ({
+  page,
+}) => {
+  await openSlide(page, 'edit-target');
+  const headline = editorCanvas(page).getByText('Editable headline', { exact: true });
+  await headline.evaluate((el) => {
+    el.setAttribute('data-slide-edit-id', 'headline');
+    el.setAttribute('data-slide-edit-slide', 'edit-target');
+    el.setAttribute('data-slide-edit-revision', 'original');
+    document.documentElement.setAttribute('data-open-slide-editor-client', 'author');
+  });
+  await headline.click();
+  const panel = page.locator('aside[data-inspector-ui]');
+  const opacity = panel.getByLabel('Opacity', { exact: true });
+  const save = page.getByRole('button', { name: 'Save', exact: true });
+  let releaseFirst!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let count = 0;
+  await page.route('**/__edit/batch', async (route) => {
+    if (++count === 1) {
+      await ready;
+      await route.fulfill({
+        json: {
+          ok: true,
+          changed: true,
+          results: [{ ok: true }],
+          editorActions: {
+            slideId: 'edit-target',
+            editorClientId: 'author',
+            baseRevision: 'original',
+            revision: 'saved',
+            actions: [
+              { kind: 'set-style', target: 'headline', key: 'opacity', before: '', value: '0.5' },
+            ],
+          },
+        },
+      });
+    } else {
+      await route.fulfill({ json: { ok: true, changed: true, results: [{ ok: true }] } });
+    }
+  });
+  await opacity.fill('50');
+  await opacity.press('Enter');
+  const firstWrite = page.waitForRequest('**/__edit/batch');
+  await save.click();
+  await firstWrite;
+  try {
+    await opacity.fill('65');
+    await opacity.press('Enter');
+  } finally {
+    releaseFirst();
+  }
+  await expect(save).toBeEnabled();
+  await headline.evaluate((el) => {
+    el.setAttribute('data-slide-edit-revision', 'saved');
+    el.setAttribute('data-slide-loc', '30:4');
+  });
+  const secondWrite = page.waitForRequest('**/__edit/batch');
+  await save.click();
+  expect((await secondWrite).postDataJSON()).toMatchObject({
+    baseRevision: 'saved',
+    edits: [
+      { line: 30, column: 4, editorTarget: 'headline', ops: [{ key: 'opacity', value: '0.65' }] },
+    ],
+  });
+});

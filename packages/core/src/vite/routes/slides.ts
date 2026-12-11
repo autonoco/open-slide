@@ -19,6 +19,7 @@ import {
 } from '../../editing/slide-ops.ts';
 import { readManifest, writeManifest } from '../../files/folders.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
+import { editorSourceRevision } from '../editor-actions.ts';
 import { withFileLock } from '../file-lock.ts';
 import { invalidateSlidesModule } from '../open-slide-plugin.ts';
 import { recordWrite } from '../recent-writes.ts';
@@ -43,6 +44,7 @@ function editSlideSource(
   entry: string,
   edit: (source: string) => SourceEdit,
   publish: (source: string) => Promise<boolean>,
+  validate?: (source: string) => Promise<boolean>,
 ): Promise<SavedSourceEdit | Extract<SourceEdit, { ok: false }>> {
   return withFileLock(entry, async () => {
     let source: string;
@@ -51,10 +53,16 @@ function editSlideSource(
     } catch {
       return { ok: false, status: 404, error: 'slide not found' };
     }
+    if (validate && !(await validate(source))) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'The page layout changed. Reload the slide before editing its pages.',
+      };
+    }
     const result = edit(source);
     if (!result.ok) return result;
-    if (result.source === source) return { ...result, published: true };
-    await fs.writeFile(entry, result.source, 'utf8');
+    if (result.source !== source) await fs.writeFile(entry, result.source, 'utf8');
     return { ...result, published: await publish(result.source) };
   });
 }
@@ -80,6 +88,18 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
   const lifecycle = <T>(action: () => Promise<T>) => withSlideLifecycleLock(ctx.slidesRoot, action);
 
   const publication = source.publication(server.config.logger);
+  const currentPageLayout = (slideId: string, visibleRevision: string | string[] | undefined) =>
+    publication
+      ? async (saved: string) => {
+          const served = await source.readPublished(slideId);
+          return (
+            served !== null &&
+            pageLayoutOfSource(saved) === pageLayoutOfSource(served) &&
+            (visibleRevision === undefined || visibleRevision === editorSourceRevision(served))
+          );
+        }
+      : undefined;
+
   server.middlewares.use('/__slides', async (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://local');
     const method = req.method ?? 'GET';
@@ -142,6 +162,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             return { ok: true, source: aligned.source };
           },
           publish(slideId),
+          currentPageLayout(slideId, req.headers['x-open-slide-revision']),
         );
         if (!result.ok) return json(res, result.status, { error: result.error });
         return json(res, 200, {
@@ -210,6 +231,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             return { ok: true, source: aligned.source };
           },
           publish(slideId),
+          currentPageLayout(slideId, req.headers['x-open-slide-revision']),
         );
         if (!result.ok) return json(res, result.status, { error: result.error });
         return json(res, 200, {

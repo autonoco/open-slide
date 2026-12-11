@@ -115,6 +115,7 @@ import {
   exportSlideAsPptx,
   type PptxExportProgress,
 } from '../lib/export-pptx';
+import { compiledEditorRevision } from '../lib/inspector/use-editor';
 import { changeNotesPages } from '../lib/inspector/use-notes';
 import type { SlideModule } from '../lib/sdk';
 import { embedCode, embedUrl } from '../lib/share-links';
@@ -334,6 +335,7 @@ export function Slide() {
         const at = indexRef.current;
         const next = plan(before.map((_, i) => i));
         if (!next) return null;
+        const visibleRevision = compiledEditorRevision();
         const moved = next.order.map((i) => before[i] ?? PendingPage);
         const position = next.order.indexOf(at);
         const nextIndex = position < 0 ? Math.min(at, next.order.length - 1) : position;
@@ -342,7 +344,9 @@ export function Slide() {
           apply: async () => {
             setDeck({ slideId, pages: moved });
             if (nextIndex !== at) showPage(nextIndex);
-            const res = await fetch(next.request, next.init);
+            const headers = new Headers(next.init.headers);
+            if (visibleRevision) headers.set('x-open-slide-revision', visibleRevision);
+            const res = await fetch(next.request, { ...next.init, headers });
             const body = (await res.json().catch(() => ({ error: res.statusText }))) as {
               error?: string;
               layout?: string;
@@ -350,7 +354,6 @@ export function Slide() {
             };
             if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
             if (body.published === false && routedRef.current === slideId) {
-              setDeck({ slideId, pages: before });
               window.location.reload();
             }
             return body.layout;

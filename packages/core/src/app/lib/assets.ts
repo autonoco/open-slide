@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { toast } from 'sonner';
 import { changedSlideIds } from './slides';
 
 export const GLOBAL_ASSET_SCOPE = '@global';
@@ -266,34 +267,42 @@ export function useAssets(slideId: string): UseAssetsResult {
     };
   }, [slideId, refresh]);
 
+  const refreshAfterMutation = useCallback(async () => {
+    try {
+      await refresh();
+    } catch (error) {
+      toast.warning(String(error));
+    }
+  }, [refresh]);
+
   const upload = useCallback(
     async (file: File, opts?: UploadOptions) => {
       if (!available) return NOOP_RESULT;
       const res = await uploadAsset(slideId, file, opts);
-      if (res.ok) await refresh();
+      if (res.ok) await refreshAfterMutation();
       return { ok: res.ok, status: res.status };
     },
-    [slideId, refresh],
+    [slideId, refreshAfterMutation],
   );
 
   const rename = useCallback(
     async (from: string, to: string) => {
       if (!available) return NOOP_RESULT;
       const res = await renameAsset(slideId, from, to);
-      if (res.ok) await refresh();
+      if (res.ok) await refreshAfterMutation();
       return { ok: res.ok, status: res.status };
     },
-    [slideId, refresh],
+    [slideId, refreshAfterMutation],
   );
 
   const remove = useCallback(
     async (name: string) => {
       if (!available) return NOOP_RESULT;
       const res = await deleteAsset(slideId, name);
-      if (res.ok) await refresh();
+      if (res.ok) await refreshAfterMutation();
       return { ok: res.ok, status: res.status };
     },
-    [slideId, refresh],
+    [slideId, refreshAfterMutation],
   );
 
   return { assets, loading, available, upload, rename, remove, refresh };

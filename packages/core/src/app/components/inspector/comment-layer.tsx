@@ -22,6 +22,7 @@ import {
   pickInspectorTarget,
 } from '@/lib/inspector/pick-target';
 import type { CommentRect, SlideComment } from '@/lib/inspector/use-comments';
+import { compiledEditorRevision } from '@/lib/inspector/use-editor';
 import { type Canvas, readCanvas, readFrame } from '@/lib/inspector/visual-dom';
 import { IS_APPLE, isTypingTarget } from '@/lib/keys';
 import { format, plural, useLocale } from '@/lib/use-locale';
@@ -33,13 +34,14 @@ type ScreenRect = { left: number; top: number; width: number; height: number };
 type Size = { width: number; height: number };
 
 type Draft =
-  | { kind: 'element'; target: SelectedTarget }
-  | { kind: 'region'; rect: Rect; target: SelectedTarget };
+  | { kind: 'element'; target: SelectedTarget; baseRevision?: string }
+  | { kind: 'region'; rect: Rect; target: SelectedTarget; baseRevision?: string };
 
 type Gesture = {
   pointerId: number;
   start: Point;
   hit: SelectedTarget | null;
+  baseRevision?: string;
   canvas: Canvas;
   moved: boolean;
 };
@@ -278,10 +280,12 @@ export function CommentLayer() {
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       setDraft(null);
       setOpenId(null);
+      const hit = targetAt(event);
       gestureRef.current = {
         pointerId: event.pointerId,
         start: point(event, canvas),
-        hit: targetAt(event),
+        hit,
+        baseRevision: hit ? compiledEditorRevision(hit.anchor) : undefined,
         canvas,
         moved: false,
       };
@@ -335,10 +339,20 @@ export function CommentLayer() {
           toast.error(t.inspector.commentRegionNoTarget);
           return;
         }
-        setDraft({ kind: 'region', rect, target });
+        setDraft({
+          kind: 'region',
+          rect,
+          target,
+          baseRevision: compiledEditorRevision(target.anchor),
+        });
         return;
       }
-      if (gesture.hit) setDraft({ kind: 'element', target: gesture.hit });
+      if (gesture.hit)
+        setDraft({
+          kind: 'element',
+          target: gesture.hit,
+          baseRevision: gesture.baseRevision,
+        });
     };
     const onUp = (event: PointerEvent) => finish(event, false);
     const onCancel = (event: Event) => {
@@ -403,7 +417,14 @@ export function CommentLayer() {
             }
           : undefined;
       try {
-        await add({ line: target.line, column: target.column, text, rect, page: pageIndex });
+        await add({
+          line: target.line,
+          column: target.column,
+          text,
+          rect,
+          page: pageIndex,
+          baseRevision: draft.baseRevision,
+        });
         setDraft(null);
       } catch (err) {
         toast.error(`${t.inspector.commentAddFailed} ${String((err as Error).message ?? err)}`);

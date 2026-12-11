@@ -73,7 +73,18 @@ function planPlaceholderBinding(ast: t.File): { local: string; splice?: Splice }
       const imported = spec.imported;
       const name = t.isIdentifier(imported) ? imported.name : imported.value;
       if (name === 'ImagePlaceholder' && !declIsTypeOnly && !readKind(spec)) {
-        return { local: spec.local.name };
+        let shadowed = false;
+        walkAll(ast, (node) => {
+          if (
+            node !== spec.local &&
+            node !== spec.imported &&
+            t.isIdentifier(node) &&
+            node.name === spec.local.name
+          ) {
+            shadowed = true;
+          }
+        });
+        if (!shadowed) return { local: spec.local.name };
       }
     }
     if (!declIsTypeOnly && !valueImport) valueImport = imp;

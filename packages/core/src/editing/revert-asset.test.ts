@@ -1,6 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import { applyRevertAsset, findAssetUsages, findReferencedAssets } from './revert-asset.ts';
 
+it('uses a fresh placeholder binding if the existing import alias is shadowed', () => {
+  const source = [
+    "import { ImagePlaceholder as P } from '@open-slide/core';",
+    "import photo from './assets/photo.png?url';",
+    'const Page = (P: string) => <img src={photo} alt={P} />;',
+    'export default [Page];',
+  ].join('\n');
+  const result = applyRevertAsset(source, './assets/photo.png');
+  expect(result).toMatchObject({ ok: true });
+  if (!result.ok) return;
+  expect(result.source).toContain(
+    "import { ImagePlaceholder as P, ImagePlaceholder as ImagePlaceholder2 } from '@open-slide/core'",
+  );
+  expect(result.source).toContain('<ImagePlaceholder2 hint=');
+});
+
 describe('findAssetUsages', () => {
   it('returns 0 when the import is absent', () => {
     const src = [

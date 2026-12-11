@@ -16,6 +16,7 @@ import { IconTooltip } from '@/components/icon-tooltip';
 import { Button } from '@/components/ui/button';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { TooltipTrigger } from '@/components/ui/tooltip';
+import { EDITOR_ACTION_TARGET_ATTR } from '@/lib/editor-action-protocol';
 import { findSlideSource, findSourceScopes } from '@/lib/inspector/fiber';
 import {
   appendTextEdit,
@@ -53,6 +54,34 @@ import {
   type StyleOp,
   snapshotBuckets,
 } from './pending-edits';
+
+function rebaseSavedTargets(
+  buckets: Map<string, Bucket>,
+  root: Element,
+  slideId: string,
+  revision: string,
+): void {
+  for (const [key, bucket] of [...buckets]) {
+    const saved = bucket.savedTarget;
+    if (!saved || saved.revision !== revision || bucket.textEdits.size) continue;
+    const anchor = root.querySelector<HTMLElement>(
+      `[${EDITOR_ACTION_TARGET_ATTR}="${CSS.escape(saved.id)}"]`,
+    );
+    if (!anchor || compiledEditorRevision(anchor) !== revision) continue;
+    const site = findSlideSource(anchor, slideId);
+    if (!site) continue;
+    const nextKey = `${site.line}:${site.column}`;
+    if (nextKey !== key && buckets.has(nextKey)) continue;
+    bucket.line = site.line;
+    bucket.column = site.column;
+    bucket.sourceRevision = revision;
+    delete bucket.savedTarget;
+    if (nextKey !== key) {
+      buckets.delete(key);
+      buckets.set(nextKey, bucket);
+    }
+  }
+}
 
 export type SelectedTarget = {
   line: number;
@@ -1107,6 +1136,9 @@ export function InspectorProvider({
   const writeEdits = useCallback(
     async (structure?: StructureRequest): Promise<BatchResponse | null> => {
       const buckets = pendingRef.current;
+      const root = document.querySelector('[data-inspector-root]');
+      const revision = compiledEditorRevision();
+      if (root && revision) rebaseSavedTargets(buckets, root, slideId, revision);
       commitFailureRef.current = null;
       if (buckets.size === 0 && !structure) return null;
       const dryRun = structure?.dryRun ?? false;
@@ -1228,7 +1260,6 @@ export function InspectorProvider({
       const committedBuckets = hasWorkerEditor && !dryRun ? snapshotBuckets(buckets) : null;
       if (!dryRun) setCommitting(true);
       try {
-        const revision = compiledEditorRevision();
         if (
           writes.some(
             ({ bucket }) =>
@@ -1239,6 +1270,18 @@ export function InspectorProvider({
           throw new Error(
             'The slide changed while these edits were pending. Discard them and try again.',
           );
+        }
+        const targetByBucket = new Map<Bucket, string>();
+        if (root && revision && !dryRun) {
+          for (const { bucket } of writes) {
+            if (targetByBucket.has(bucket)) continue;
+            const target = root
+              .querySelector(
+                `[data-slide-loc="${bucket.line}:${bucket.column}"][${EDITOR_ACTION_TARGET_ATTR}]`,
+              )
+              ?.getAttribute(EDITOR_ACTION_TARGET_ATTR);
+            if (target) targetByBucket.set(bucket, target);
+          }
         }
         const response = await applyBatch(
           [...writes.map((p) => p.edit), ...extra],
@@ -1264,6 +1307,16 @@ export function InspectorProvider({
             settle(item);
           } else {
             failures.push(`line ${item.edit.line}: ${r.error ?? 'edit failed'}`);
+          }
+        }
+        if (response.editorActions) {
+          const savedTargets = new Set(
+            response.editorActions.actions.map((action) => action.target),
+          );
+          for (const [bucket, id] of targetByBucket) {
+            if (savedTargets.has(id) && !bucketIsEmpty(bucket)) {
+              bucket.savedTarget = { id, revision: response.editorActions.revision };
+            }
           }
         }
         refreshCount();
@@ -1468,7 +1521,12 @@ export function InspectorProvider({
       const loc = el.dataset.slideLoc;
       if (!loc) return;
       const bucket = buckets.get(loc);
-      if (!bucket) return;
+      if (
+        !bucket ||
+        (bucket.sourceRevision !== undefined &&
+          bucket.sourceRevision !== compiledEditorRevision(el))
+      )
+        return;
       const style = el.style as unknown as Record<string, string>;
       for (const [key, op] of bucket.styleOps) {
         const v = op.value ?? '';
@@ -1485,6 +1543,8 @@ export function InspectorProvider({
       const previews = hasWorkerEditor ? savedPreviews.get(slideId) : undefined;
       if (pendingRef.current.size === 0 && !previews?.size) return;
       observer?.disconnect();
+      const revision = compiledEditorRevision();
+      if (revision) rebaseSavedTargets(pendingRef.current, root, slideId, revision);
       for (const buckets of [previews, pendingRef.current]) {
         if (!buckets) continue;
         const relocations: { key: string; nextKey: string; bucket: Bucket }[] = [];

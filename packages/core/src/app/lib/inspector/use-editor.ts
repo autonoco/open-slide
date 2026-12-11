@@ -51,7 +51,12 @@ export type BatchOptions = {
   atomic?: boolean;
 };
 
-export type BatchResponse = { results: EditResult[]; undoToken?: string; aborted?: boolean };
+export type BatchResponse = {
+  results: EditResult[];
+  undoToken?: string;
+  aborted?: boolean;
+  editorActions?: EditorActions;
+};
 
 function isPlainEdit(edit: Edit | StructureEdit): edit is Edit {
   return 'line' in edit && edit.ops.every((op) => !STRUCTURE_KINDS.has(op.kind));
@@ -172,7 +177,12 @@ export function useEditor(slideId: string) {
         throw new Error(body.error ?? `POST /__edit/batch → ${res.status}`);
       }
       acknowledgeEditorActions(body.editorActions);
-      return { results: body.results ?? [], undoToken: body.undoToken, aborted: body.aborted };
+      return {
+        results: body.results ?? [],
+        undoToken: body.undoToken,
+        aborted: body.aborted,
+        editorActions: body.editorActions,
+      };
     },
     [slideId],
   );

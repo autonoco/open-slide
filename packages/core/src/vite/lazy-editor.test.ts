@@ -84,8 +84,12 @@ describe('lazy editor source and revisions', () => {
 
   afterEach(async () => {
     await new Promise<void>((resolve) => {
-      if (http) http.close(() => resolve());
-      else resolve();
+      if (!http) {
+        resolve();
+        return;
+      }
+      http.close(() => resolve());
+      http.closeAllConnections();
     });
     http = undefined;
     await vite?.close();
@@ -563,6 +567,23 @@ describe('lazy editor source and revisions', () => {
     expect(await readFile(authoring, 'utf8')).toContain('<P hint=');
   });
 
+  it('protects an asset imported through an equivalent module path', async () => {
+    const dir = path.join(path.dirname(compiled), 'assets');
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'photo.png'), 'image');
+    const source =
+      "import photo from './assets/./photo.png';\nexport default [() => <img src={photo} />];";
+    await writeFile(authoring, source);
+    await writeFile(compiled, source);
+    const asset = new URL('/__assets/example/photo.png', origin);
+    expect((await fetch(asset, { method: 'DELETE' })).status).toBe(409);
+    const listed = await fetch(new URL(`${asset}/usages`));
+    await expect(listed.json()).resolves.toEqual({
+      usages: [{ slideId, count: 1 }],
+      totalCount: 1,
+    });
+  });
+
   it('checks nested asset module paths without broadening the upload filename rules', async () => {
     const folder = path.join(path.dirname(compiled), 'assets', 'icons');
     await mkdir(folder, { recursive: true });
@@ -703,7 +724,11 @@ describe('lazy editor source and revisions', () => {
       expect(response.ok).toBe(true);
       await expect(response.json()).resolves.toMatchObject({ ok: true, published: false });
       expect(await readFile(compiled, 'utf8')).toBe(initial);
-      expect(await readFile(authoring, 'utf8')).not.toBe(initial);
+      const savedLayout = await readFile(authoring, 'utf8');
+      expect(savedLayout).not.toBe(initial);
+      const staleDelete = await jsonRequest('/__slides/example/pages/0', {}, 'DELETE');
+      expect(staleDelete.status).toBe(409);
+      expect(await readFile(authoring, 'utf8')).toBe(savedLayout);
     } finally {
       spy.mockRestore();
     }

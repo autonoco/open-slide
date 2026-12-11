@@ -31,8 +31,7 @@ export function matchManagedAssetImport(
 ) {
   return (specifier: string) => {
     if (specifier === assetPath || specifier.startsWith(`${assetPath}?`)) return true;
-    if (!specifier.startsWith(`${assetPath}#`)) return false;
     const resolved = resolveManagedAssetImport(ctx, slideId, specifier);
-    return resolved === null || resolved === file;
+    return resolved === file || (resolved === null && specifier.startsWith(`${assetPath}#`));
   };
 }
