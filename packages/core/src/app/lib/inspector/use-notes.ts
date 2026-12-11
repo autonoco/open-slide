@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { EditorActions } from '@/lib/editor-action-protocol';
+import type { EditorSaveDelivery } from '@/lib/editor-action-protocol';
 import { acknowledgeEditorActions, editorActionClientId } from '@/lib/replay-editor-actions';
+import { offerSlidePublication } from '@/lib/slide-publication';
 import { forgetWrite, onAbandon, trackWrite, useUnsavedSource } from '@/lib/unsaved';
 
 export type NoteSaveStatus =
@@ -127,10 +128,9 @@ async function sendNotes(target: Target, text: string): Promise<WriteResult> {
       }),
       signal: ctl.signal,
     });
-    const body = (await res.json().catch(() => ({}))) as {
+    const body = (await res.json().catch(() => ({}))) as EditorSaveDelivery & {
       error?: string;
       layout?: unknown;
-      editorActions?: EditorActions;
     };
     if (res.ok) acknowledgeEditorActions(body.editorActions);
     if (inflight.get(key) !== entry) return { kind: 'skipped' };
@@ -140,6 +140,8 @@ async function sendNotes(target: Target, text: string): Promise<WriteResult> {
       if (layouts.get(slot.slideId) === layout) layouts.set(slot.slideId, body.layout);
     }
     if (!res.ok) throw new Error(body.error ?? `PUT /__notes → ${res.status}`);
+    if (body.published === false)
+      offerSlidePublication(slot.slideId, 'Notes saved. Publication is pending.');
     sessionCache.set(key, text);
     for (const left of detached) {
       if (!sameTarget(left, slot) || left.seq > startSeq) continue;

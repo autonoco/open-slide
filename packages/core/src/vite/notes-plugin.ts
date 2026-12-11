@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as t from '@babel/types';
 import type { Plugin, ViteDevServer } from 'vite';
-import type { EditorActionRelay, EditorActions } from '../app/lib/editor-action-protocol.ts';
+import type { EditorActionRelay, EditorSaveDelivery } from '../app/lib/editor-action-protocol.ts';
 import { parseSource } from '../editing/babel-walk.ts';
 import { pageLayoutOfSource } from '../editing/slide-ops.ts';
 import { validateMutationRequest } from '../http/request-guard.ts';
@@ -150,7 +150,7 @@ export function applyNotesEdit(source: string, index: number, text: string): App
 }
 
 export type SaveNotesResult =
-  | { ok: true; changed: boolean; editorActions?: EditorActions }
+  | ({ ok: true; changed: boolean } & EditorSaveDelivery)
   | { ok: false; status: number; error: string; layout?: string };
 
 export function readPageLayout(file: string): Promise<string | null> {
@@ -165,7 +165,7 @@ export function saveNotes(
   index: number,
   text: string,
   layout?: string,
-  onWrite?: (before: string, after: string) => Promise<EditorActions | undefined>,
+  onWrite?: (before: string, after: string) => Promise<EditorSaveDelivery>,
 ): Promise<SaveNotesResult> {
   return withFileLock(file, async () => {
     const source = await readSlideSource(file);
@@ -187,8 +187,8 @@ export function saveNotes(
     if (changed) {
       recordWrite(file);
       await fs.writeFile(file, result.source, 'utf8');
-      const editorActions = await onWrite?.(source, result.source);
-      if (editorActions?.editorClientId) return { ok: true, changed, editorActions };
+      const delivery = await onWrite?.(source, result.source);
+      return { ok: true, changed, ...delivery };
     }
     return { ok: true, changed };
   });
@@ -248,7 +248,7 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
           }
 
           const onWrite = opts.editorActionSourceDir
-            ? async (before: string, after: string) => {
+            ? async (before: string, after: string): Promise<EditorSaveDelivery> => {
                 const receipt = await broadcastEditorActions(
                   server,
                   {
@@ -262,19 +262,17 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
                   },
                   opts.editorActionRelay,
                 );
-                if (!receipt) await source.publishSaved(server, slideId, after);
-                return receipt;
+                if (receipt) return receipt.editorClientId ? { editorActions: receipt } : {};
+                return (await source.publishSaved(server, slideId, after))
+                  ? {}
+                  : { published: false };
               }
             : undefined;
           const result = await saveNotes(file, body.index, body.text, body.layout, onWrite);
           if (!result.ok) {
             return json(res, result.status, { error: result.error, layout: result.layout });
           }
-          return json(res, 200, {
-            ok: true,
-            changed: result.changed,
-            editorActions: result.editorActions,
-          });
+          return json(res, 200, result);
         } catch (err) {
           json(res, 500, { error: String((err as Error).message ?? err) });
         }

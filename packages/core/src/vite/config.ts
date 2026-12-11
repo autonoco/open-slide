@@ -86,13 +86,12 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
   const bundledDev = opts.mode === 'serve' && opts.bundledDev === true;
   const editorActionBroadcasts = opts.mode === 'serve' && opts.editorActionBroadcasts === true;
   const editorActionSourceDir = editorActionBroadcasts ? opts.editorActionSourceDir : undefined;
-  const authoringDeny = editorActionSourceDir
-    ? [
-        ...new Set([
-          path.resolve(userCwd, editorActionSourceDir),
-          canonicalDirectory(path.resolve(userCwd, editorActionSourceDir)),
-        ]),
-      ].map((directory) => `${fg.convertPathToPattern(directory)}/**`)
+  const protectedSource =
+    opts.editorActionSourceDir && path.resolve(userCwd, opts.editorActionSourceDir);
+  const authoringDeny = protectedSource
+    ? [...new Set([protectedSource, canonicalDirectory(protectedSource)])].map(
+        (directory) => `${fg.convertPathToPattern(directory)}/**`,
+      )
     : [];
   const editorActionRelay = editorActionBroadcasts ? opts.editorActionRelay : undefined;
   const slideEntry = new RegExp(

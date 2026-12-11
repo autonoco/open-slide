@@ -63,12 +63,16 @@ function jsonRequest(
   });
 }
 
-async function startVite(editorActionSourceDir?: string, base?: string) {
+async function startVite(
+  editorActionSourceDir?: string,
+  base?: string,
+  editorActionBroadcasts = true,
+) {
   const config = await createViteConfig({
     userCwd: root,
     config: { slidesDir: 'compiled', base },
     mode: 'serve',
-    editorActionBroadcasts: true,
+    editorActionBroadcasts,
     editorActionSourceDir,
     editorActionRelay: relay,
   });
@@ -526,12 +530,20 @@ describe('lazy editor source and revisions', () => {
       expect(await readFile(authoring, 'utf8')).toContain('<ImagePlaceholder');
       expect(await readFile(compiled, 'utf8')).toBe(withAsset);
       const blocked = await deleteAsset();
-      expect(blocked.status).toBe(500);
+      expect(blocked.status).toBe(409);
       expect(await readFile(assetFile, 'utf8')).toBe('image');
     } finally {
       spy.mockRestore();
     }
 
+    const servedUsage = await fetch(new URL('/__assets/@global/saved.png/usages', origin));
+    await expect(servedUsage.json()).resolves.toEqual({
+      usages: [{ slideId, count: 1 }],
+      totalCount: 1,
+    });
+    expect((await deleteAsset()).status).toBe(409);
+    const published = await jsonRequest('/__edit/revert-asset', { assetPath });
+    await expect(published.json()).resolves.toEqual({ ok: true, changed: false });
     expect((await deleteAsset()).status).toBe(200);
     expect(await readFile(compiled, 'utf8')).toBe(await readFile(authoring, 'utf8'));
     await expect(readFile(assetFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
@@ -567,11 +579,16 @@ describe('lazy editor source and revisions', () => {
     },
   );
 
-  it.each(['<Icon />', '<Icon.Small />'])('requires manual removal for %s', async (jsx) => {
+  it.each([
+    ['Icon', '<Icon />'],
+    ['Icon', '<Icon.Small />'],
+    ['icons', '<icons.Small />'],
+    ['_Icon', '<_Icon />'],
+  ])('requires manual removal for %s in %s', async (binding, jsx) => {
     const dir = path.join(root, 'assets');
     await mkdir(dir);
     await writeFile(path.join(dir, 'icon.svg'), '<svg/>');
-    const source = `import Icon from '@assets/icon.svg';\nexport default [() => ${jsx}];`;
+    const source = `import ${binding} from '@assets/icon.svg';\nexport default [() => ${jsx}];`;
     await writeFile(authoring, source);
     await writeFile(compiled, source);
     const asset = new URL('/__assets/@global/icon.svg', origin);
@@ -583,6 +600,32 @@ describe('lazy editor source and revisions', () => {
     const revert = await jsonRequest('/__edit/revert-asset', { assetPath: '@assets/icon.svg' });
     expect(revert.status).toBe(422);
     expect(await readFile(authoring, 'utf8')).toBe(source);
+  });
+
+  it('does not publish pending source when deleting a global asset used by served slides', async () => {
+    const other = await writeFixture('compiled', 'other');
+    const importing =
+      "import photo from '@assets/shared.png';\nexport default [() => <img src={photo} />];";
+    const assetDir = path.join(root, 'assets');
+    await mkdir(assetDir);
+    await writeFile(path.join(assetDir, 'shared.png'), 'image');
+    await writeFile(compiled, importing);
+    await writeFile(other, importing);
+    const entries = await fs.readdir(path.dirname(path.dirname(compiled)), { withFileTypes: true });
+    const first = entries.find((entry) => entry.name === 'example' || entry.name === 'other')?.name;
+    const pending = initial.replace('Hello', 'Unrelated pending edit');
+    if (first === 'example') {
+      await writeFile(authoring, pending);
+    } else {
+      await rm(path.dirname(authoring), { recursive: true });
+      const firstSource = await writeFixture('authoring', 'other');
+      await writeFile(firstSource, pending);
+    }
+    const asset = new URL('/__assets/@global/shared.png', origin);
+    expect((await fetch(asset, { method: 'DELETE' })).status).toBe(409);
+    expect(await readFile(compiled, 'utf8')).toBe(importing);
+    expect(await readFile(other, 'utf8')).toBe(importing);
+    expect(await readFile(path.join(assetDir, 'shared.png'), 'utf8')).toBe('image');
   });
 
   it('protects an asset imported through an equivalent module path', async () => {
@@ -857,11 +900,17 @@ describe('lazy editor source and revisions', () => {
     expect(await readFile(compiled, 'utf8')).toContain('Saved under subpath');
   });
 
-  it('keeps unpublished authoring source outside the dev file server', async () => {
+  it('keeps unpublished authoring source private even with broadcasts disabled', async () => {
     await writeFile(authoring, initial.replace('Hello', 'Unpublished private content'));
-    const response = await fetch(new URL(`/@fs${authoring}`, origin));
-    expect(response.status).toBe(403);
-    expect(await response.text()).not.toContain('Unpublished private content');
+    const checkPrivate = async () => {
+      const response = await fetch(new URL(`/@fs${authoring}`, origin));
+      expect(response.status).toBe(403);
+      expect(await response.text()).not.toContain('Unpublished private content');
+    };
+    await checkPrivate();
+    await stopVite();
+    await startVite('authoring', undefined, false);
+    await checkPrivate();
   });
 
   it('reports retired files separately and retries cleanup without deleting a live slide', async () => {
@@ -934,6 +983,47 @@ describe('lazy editor source and revisions', () => {
     expect(saved).toContain('Still saved');
     expect(await readFile(compiled, 'utf8')).toBe(saved);
   });
+
+  it.each(['edit', 'batch', 'notes'])(
+    'reports a saved %s while publication is pending',
+    async (kind) => {
+      relay.mockRejectedValueOnce(new Error('relay unavailable'));
+      const rename = fs.rename;
+      const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === compiled) throw new Error('compiled entry unavailable');
+        return rename(from, to);
+      });
+      const edit = {
+        line: 3,
+        column: 4,
+        editorTarget: 'headline',
+        ops: [{ kind: 'set-text', value: 'Saved pending publication' }],
+      };
+      const envelope = {
+        baseRevision: editorSourceRevision(initial),
+        editorClientId: 'a'.repeat(32),
+      };
+      try {
+        const response = await (kind === 'notes'
+          ? jsonRequest('/__notes', { index: 0, text: 'Saved pending publication' }, 'PUT')
+          : kind === 'batch'
+            ? jsonRequest('/__edit/batch', { ...envelope, edits: [edit] })
+            : jsonRequest('/__edit', { ...envelope, ...edit }));
+        expect(response.status).toBe(200);
+        await expect(response.json()).resolves.toMatchObject({
+          ok: true,
+          changed: true,
+          published: false,
+        });
+        expect(await readFile(authoring, 'utf8')).toContain('Saved pending publication');
+        expect(await readFile(compiled, 'utf8')).toBe(initial);
+      } finally {
+        spy.mockRestore();
+      }
+      expect((await jsonRequest('/__slides/example/publish', {})).ok).toBe(true);
+      expect(await readFile(compiled, 'utf8')).toBe(await readFile(authoring, 'utf8'));
+    },
+  );
 
   it('bounds a hung notes relay and lets another save acquire the same source lock', async () => {
     let begin!: (signal: AbortSignal) => void;

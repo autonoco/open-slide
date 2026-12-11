@@ -720,7 +720,7 @@ export function InspectorProvider({
       column: number,
       anchor: HTMLElement | null,
       ops: EditOp[],
-      revision = compiledEditorRevision(anchor),
+      revision: string | undefined,
     ) => {
       const key = bucketKey(`${line}:${column}`, revision);
       let bucket = pendingRef.current.get(key);
@@ -895,8 +895,8 @@ export function InspectorProvider({
       line: number,
       column: number,
       snaps: Snap[],
+      revision: string | undefined,
       recreate = false,
-      revision = compiledEditorRevision(),
     ) => {
       const key = bucketKey(`${line}:${column}`, revision);
       let bucket = pendingRef.current.get(key);
@@ -991,13 +991,14 @@ export function InspectorProvider({
             ? first.attr
             : 'text'
         : 'noop';
-      const coalesceKey = `inspector:${target.line}:${target.column}:${first?.kind ?? 'noop'}:${opKey}`;
+      const key = bucketKey(`${target.line}:${target.column}`, revision);
+      const coalesceKey = `inspector:${key}:${first?.kind ?? 'noop'}:${opKey}`;
       const reveal = [captureRevealTarget(target)];
       history.record({
         coalesceKey,
         pageIndex,
         undo: () => {
-          restoreSnapshot(target.line, target.column, snaps);
+          restoreSnapshot(target.line, target.column, snaps, revision);
           revealTargets(reveal, pageIndex);
         },
         redo: () => {
@@ -1011,7 +1012,7 @@ export function InspectorProvider({
             );
           }
           if (textAfter.length)
-            restoreSnapshot(target.line, target.column, textAfter, true, revision);
+            restoreSnapshot(target.line, target.column, textAfter, revision, true);
           revealTargets(reveal, pageIndex);
         },
       });
@@ -1044,12 +1045,15 @@ export function InspectorProvider({
         applyOpsRaw(edit.line, edit.column, edit.anchor, edit.ops, edit.sourceRevision);
       const reveal = edits.map(captureRevealTarget);
       history.record({
-        coalesceKey,
+        coalesceKey:
+          coalesceKey === undefined
+            ? undefined
+            : `${coalesceKey}:${JSON.stringify(edits.map((edit) => edit.sourceRevision))}`,
         pageIndex,
         undo: () => {
           for (let index = edits.length - 1; index >= 0; index--) {
             const edit = edits[index];
-            restoreSnapshot(edit.line, edit.column, snapshots[index]);
+            restoreSnapshot(edit.line, edit.column, snapshots[index], edit.sourceRevision);
           }
           revealTargets(reveal, pageIndex);
         },

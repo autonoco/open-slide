@@ -101,6 +101,38 @@ test('replaying removal after a rebuilt source rejects the old coordinates', asy
   expect(writes).toBe(0);
 });
 
+for (const kind of ['style', 'position'] as const) {
+  test(`undo clears a pending ${kind} edit made before a slide rebuild`, async ({ page }) => {
+    await openSlide(page, 'edit-target');
+    const headline = editorCanvas(page).getByText('Editable headline', { exact: true });
+    await headline.evaluate((element) =>
+      element.setAttribute('data-slide-edit-revision', 'before'),
+    );
+    await headline.click();
+    if (kind === 'style') {
+      const opacity = page
+        .locator('aside[data-inspector-ui]')
+        .getByLabel('Opacity', { exact: true });
+      await opacity.fill('65');
+      await opacity.press('Enter');
+    } else {
+      await page.keyboard.press('ArrowRight');
+    }
+    const save = page.getByRole('button', { name: 'Save', exact: true });
+    await expect(save).toBeEnabled();
+    await headline.evaluate((element) => {
+      element.setAttribute('data-slide-edit-revision', 'after');
+      element.style.opacity = '0.9';
+      element.style.translate = '4px';
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    });
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect(save).toHaveCount(0);
+    await expect(headline).toHaveCSS('opacity', '0.9');
+    await expect(headline).toHaveCSS('translate', '4px');
+  });
+}
+
 test('bundled slide updates refresh the global asset list', async ({ page }) => {
   await page.goto('/assets');
   await expect(page.locator('label').getByText('Upload', { exact: true })).toBeVisible();
@@ -180,6 +212,65 @@ test('warns when opening the last published slide after a refresh failure', asyn
   await page.reload();
   await expect(editorCanvas(page).getByText('Editable headline', { exact: true })).toBeVisible();
   await expect(warning).toHaveCount(0);
+});
+
+test('a slide card refreshes when a saved title is published', async ({ page }) => {
+  await page.route('**/@id/__x00__virtual:open-slide/slides', async (route) => {
+    const response = await route.fetch();
+    const code = (await response.text()).replace(
+      'export async function loadSlide(id)',
+      'async function originalLoadSlide(id)',
+    );
+    await route.fulfill({
+      response,
+      body: `${code}
+        let published = false;
+        window.addEventListener('open-slide:bundled-slide-changed', () => { published = true });
+        export async function loadSlide(id) {
+          const slide = await originalLoadSlide(id);
+          if (!published || id !== 'edit-target') return slide;
+          return { ...slide, meta: { ...slide.meta, title: 'Published title' } };
+        }
+      `,
+    });
+  });
+  await page.goto('/');
+  await expect(page.getByRole('link', { name: 'Edit Target', exact: true })).toBeVisible();
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      new CustomEvent('open-slide:bundled-slide-changed', {
+        detail: { slideIds: ['edit-target'] },
+      }),
+    );
+  });
+  await expect(page.getByRole('link', { name: 'Published title', exact: true })).toBeVisible();
+});
+
+test('a saved formatting edit offers publication retry without resaving the edit', async ({
+  page,
+}) => {
+  let saves = 0;
+  await page.route('**/__edit/batch', async (route) => {
+    saves++;
+    await route.fulfill({
+      json: { ok: true, changed: true, results: [{ ok: true }], published: false },
+    });
+  });
+  await page.route('**/__slides/edit-target/publish', (route) =>
+    route.fulfill({ json: { ok: true } }),
+  );
+  await openSlide(page, 'edit-target');
+  await editorCanvas(page).getByText('Editable headline', { exact: true }).click();
+  const opacity = page.locator('aside[data-inspector-ui]').getByLabel('Opacity', { exact: true });
+  await opacity.fill('65');
+  await opacity.press('Enter');
+  const save = page.getByRole('button', { name: 'Save', exact: true });
+  await save.click();
+  await expect(page.getByText('Edits saved. Publication is pending.')).toBeVisible();
+  await expect(save).toHaveCount(0);
+  await page.getByRole('button', { name: 'Retry publication' }).click();
+  await expect(page.getByText('Slide published.', { exact: true })).toBeVisible();
+  expect(saves).toBe(1);
 });
 
 test('retrying publication leaves a pending formatting draft in the editor', async ({ page }) => {

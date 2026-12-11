@@ -210,7 +210,11 @@ export function applyRevertAsset(source: string, assetPath: AssetImport): ApplyE
     if (t.isJSXOpeningElement(n)) {
       let name = n.name;
       while (t.isJSXMemberExpression(name)) name = name.object;
-      if (t.isJSXIdentifier(name) && name.name === identifier && /^[A-Z]/.test(identifier)) {
+      if (
+        t.isJSXIdentifier(name) &&
+        name.name === identifier &&
+        (t.isJSXMemberExpression(n.name) || !t.react.isCompatTag(name.name))
+      ) {
         foreign = true;
       }
     }

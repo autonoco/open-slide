@@ -40,4 +40,9 @@ export type EditorActions = {
   actions: EditorAction[];
 };
 
+export type EditorSaveDelivery = {
+  editorActions?: EditorActions;
+  published?: false;
+};
+
 export type EditorActionRelay = (update: EditorActions, signal: AbortSignal) => Promise<void>;

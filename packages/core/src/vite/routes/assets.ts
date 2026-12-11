@@ -19,7 +19,6 @@ import {
 } from '../../files/assets.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
 import { matchManagedAssetImport } from '../asset-imports.ts';
-import { withFileLock } from '../file-lock.ts';
 import { slideSource, withSlideLifecycleLock } from '../slide-source.ts';
 import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
 
@@ -64,18 +63,11 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         }
       }
       for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
-        const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
-        if (!hasAssetImport(source, matches)) continue;
-        const entry = slides.entry(slideId);
-        const published =
-          entry &&
-          (await withFileLock(entry, async () => {
-            const saved = await readSlideSource(entry);
-            if (saved === null || hasAssetImport(saved, matches)) return false;
-            return await slides.publish(server, slideId, saved);
-          }));
-        if (!published) {
-          return { status: 409, body: { error: 'Asset is still imported by a served slide.' } };
+        if (hasAssetImport(source, matchManagedAssetImport(ctx, slideId, assetPath, file))) {
+          return {
+            status: 409,
+            body: { error: 'Revert the asset from the served slide before deleting it.' },
+          };
         }
       }
     }
@@ -115,10 +107,12 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         const usages: Array<{ slideId: string; count: number; manual?: true }> = [];
         let totalCount = 0;
         const authoringIds = new Set<string>();
+        const reportedIds = new Set<string>();
         for await (const { slideId, source } of sources(scope)) {
           authoringIds.add(slideId);
           const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
           if (!hasAssetImport(source, matches)) continue;
+          reportedIds.add(slideId);
           const count = findAssetUsages(source, matches);
           if (applyRevertAsset(source, matches).ok) {
             usages.push({ slideId, count });
@@ -130,9 +124,13 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (ctx.editorActionSourceRoot) {
           for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
             const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
-            if (authoringIds.has(slideId) || !hasAssetImport(source, matches)) continue;
+            if (reportedIds.has(slideId) || !hasAssetImport(source, matches)) continue;
             const count = findAssetUsages(source, matches);
-            usages.push({ slideId, count, manual: true });
+            usages.push({
+              slideId,
+              count,
+              ...(authoringIds.has(slideId) ? {} : { manual: true }),
+            });
             totalCount += count;
           }
         }

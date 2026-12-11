@@ -4,9 +4,11 @@ import {
   EDITOR_ACTION_TARGET_ATTR,
   EDITOR_ACTION_VISIBLE_REVISION_ATTR,
   type EditorActions,
+  type EditorSaveDelivery,
 } from '../editor-action-protocol';
 import { hasWorkerEditor } from '../hosted-editor';
 import { acknowledgeEditorActions, editorActionClientId } from '../replay-editor-actions';
+import { offerSlidePublication } from '../slide-publication';
 
 export type EditOp =
   | { kind: 'set-style'; key: string; value: string | null; prevText?: string }
@@ -128,10 +130,9 @@ export function useEditor(slideId: string) {
           editorClientId: address.baseRevision ? editorActionClientId() : undefined,
         }),
       });
-      const body = (await res.json().catch(() => ({}))) as {
+      const body = (await res.json().catch(() => ({}))) as EditorSaveDelivery & {
         error?: string;
         changed?: boolean;
-        editorActions?: EditorActions;
       };
       if (!res.ok) {
         throw new Error(body.error ?? `POST /__edit → ${res.status}`);
@@ -140,6 +141,8 @@ export function useEditor(slideId: string) {
         throw new NoOpEditError();
       }
       acknowledgeEditorActions(body.editorActions);
+      if (body.published === false)
+        offerSlidePublication(slideId, 'Edits saved. Publication is pending.');
     },
     [slideId],
   );
@@ -169,14 +172,14 @@ export function useEditor(slideId: string) {
           editorClientId: address.baseRevision ? editorActionClientId() : undefined,
         }),
       });
-      const body = (await res.json().catch(() => ({}))) as Partial<BatchResponse> & {
-        error?: string;
-        editorActions?: EditorActions;
-      };
+      const body = (await res.json().catch(() => ({}))) as Partial<BatchResponse> &
+        EditorSaveDelivery & { error?: string };
       if (!res.ok) {
         throw new Error(body.error ?? `POST /__edit/batch → ${res.status}`);
       }
       acknowledgeEditorActions(body.editorActions);
+      if (body.published === false)
+        offerSlidePublication(slideId, 'Edits saved. Publication is pending.');
       return {
         results: body.results ?? [],
         undoToken: body.undoToken,
@@ -199,7 +202,12 @@ export function useEditor(slideId: string) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ slideId, token, direction }),
       });
-      if (res.ok) return;
+      if (res.ok) {
+        const body = (await res.json().catch(() => ({}))) as EditorSaveDelivery;
+        if (body.published === false)
+          offerSlidePublication(slideId, 'Edits saved. Publication is pending.');
+        return;
+      }
       const body = (await res.json().catch(() => ({}))) as { error?: string };
       throw new Error(body.error ?? `POST /__edit/restore → ${res.status}`);
     },

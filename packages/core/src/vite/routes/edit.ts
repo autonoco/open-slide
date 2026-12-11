@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import type { ViteDevServer } from 'vite';
+import type { EditorSaveDelivery } from '../../app/lib/editor-action-protocol.ts';
 import { applyEditBatch, type BatchEdit, type BatchEditResult } from '../../editing/batch-edit.ts';
 import { applyEdit, type EditOp } from '../../editing/edit-ops.ts';
 import {
@@ -126,7 +127,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     edits: BatchEdit[],
     results: BatchEditResult[],
     editorClientId?: string,
-  ) {
+  ): Promise<EditorSaveDelivery> {
     const message = ctx.editorActionBroadcasts
       ? describeEditorActions(slideId, source, updated, edits, results)
       : null;
@@ -134,9 +135,9 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     if (message && coversEditorEdits(message, edits)) {
       if (ctx.editorActionRelay) message.editorClientId = actionOrigin(editorClientId);
       const receipt = await broadcastEditorActions(server, message, ctx.editorActionRelay);
-      if (receipt) return receipt.editorClientId ? receipt : undefined;
+      if (receipt) return receipt.editorClientId ? { editorActions: receipt } : {};
     }
-    await publishSaved(server, slideId, updated);
+    return (await publishSaved(server, slideId, updated)) ? {} : { published: false };
   }
 
   function staleSource(source: string, revision?: string): boolean {
@@ -193,7 +194,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           const changed = result.source !== source;
           const missing = await missingNewAsset(slideId, source, result.source);
           if (missing) return json(res, 409, { error: missing });
-          const editorActions = changed
+          const delivery = changed
             ? await saveEdit(
                 file,
                 slideId,
@@ -204,7 +205,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
                 body.editorClientId,
               )
             : undefined;
-          return json(res, 200, { ok: true, changed, editorActions });
+          return json(res, 200, { ok: true, changed, ...delivery });
         });
       }
 
@@ -294,14 +295,14 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           }
           const missing = await missingNewAsset(slideId, source, updated);
           if (missing) return json(res, 409, { error: missing });
-          const editorActions = changed
+          const delivery = changed
             ? await saveEdit(file, slideId, source, updated, edits, results, body.editorClientId)
             : undefined;
           const undoToken =
             structureBase !== undefined && structureBase !== updated
               ? journalStructure({ file, before: structureBase, after: updated })
               : undefined;
-          return json(res, 200, { ok: true, changed, results, undoToken, editorActions });
+          return json(res, 200, { ok: true, changed, results, undoToken, ...delivery });
         });
       }
 
@@ -326,8 +327,8 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           const missing = await missingNewAsset(slideId, source, to);
           if (missing) return json(res, 409, { error: missing });
           await fs.writeFile(file, to, 'utf8');
-          await publishSaved(server, slideId, to);
-          return json(res, 200, { ok: true });
+          const published = await publishSaved(server, slideId, to);
+          return json(res, 200, { ok: true, ...(published ? {} : { published: false }) });
         });
       }
 
