@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { Logger, ViteDevServer } from 'vite';
+import { type Logger, normalizePath, type ViteDevServer } from 'vite';
 import { resolveSlideEntry, type SlideDirectoryPublication } from '../editing/slide-ops.ts';
 import { withFileLock } from './file-lock.ts';
 import { readSlideSource } from './routes/context.ts';
@@ -31,6 +31,15 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     }
   }
 
+  async function hasRetired(slideId: string): Promise<boolean> {
+    try {
+      return (await fs.stat(path.join(retiredRoot, slideId))).isDirectory();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+  }
+
   function removeRetired(slideId: string) {
     return fs.rm(path.join(retiredRoot, slideId), { recursive: true, force: true });
   }
@@ -46,7 +55,7 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     try {
       await fs.writeFile(temp, source, 'utf8');
       await fs.rename(temp, compiled);
-      server.moduleGraph.onFileChange(compiled);
+      server.moduleGraph.onFileChange(normalizePath(compiled));
       return true;
     } finally {
       await cleanup(server.config.logger, temp, false);
@@ -109,6 +118,7 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     entry,
     readPublished,
     retirePublished,
+    hasRetired,
     removeRetired,
     publish,
     publishSaved,

@@ -6,7 +6,7 @@ import {
   EDITOR_ACTION_SLIDE_ATTR,
 } from '../app/lib/editor-action-protocol.ts';
 import { tryParse, walkJsx } from '../editing/babel-walk.ts';
-import { SLIDE_ID_RE } from '../editing/slide-ops.ts';
+import { pageLayoutOfSource, SLIDE_ID_RE } from '../editing/slide-ops.ts';
 import { editorActionTarget, editorSourceRevision } from './editor-actions.ts';
 
 // Inject `data-slide-loc="<line>:<col>"` onto every host JSX element in
@@ -100,8 +100,14 @@ export function locTagsPlugin(opts: LocTagsPluginOptions): Plugin {
         /^index\.[jt]sx?$/.test(entry) &&
         SLIDE_ID_RE.test(slideId);
       const next = injectLocTags(code, broadcast ? slideId : undefined);
-      if (next === null) return null;
-      return { code: next, map: null };
+      if (broadcast) {
+        const editor = { revision: editorSourceRevision(code), layout: pageLayoutOfSource(code) };
+        return {
+          code: `${next ?? code}\nexport const __openSlideEditor = ${JSON.stringify(editor)};\n`,
+          map: null,
+        };
+      }
+      return next === null ? null : { code: next, map: null };
     },
   };
 }

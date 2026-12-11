@@ -12,15 +12,11 @@ export function resolveManagedAssetImport(ctx: ApiContext, slideId: string, spec
     global ? GLOBAL_SCOPE : slideId,
   );
   if (!root) return null;
-  const name = specifier.slice((global ? '@assets/' : './assets/').length);
-  const withoutQuery = name.split('?', 1)[0];
-  for (const candidate of new Set([withoutQuery, withoutQuery.split('#', 1)[0]])) {
-    if (!candidate || path.isAbsolute(candidate) || candidate.includes('\\')) continue;
-    const file = path.resolve(root, candidate);
-    if (!file.startsWith(root + path.sep)) continue;
-    if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
-  }
-  return null;
+  const name = specifier.slice((global ? '@assets/' : './assets/').length).split(/[?#]/, 1)[0];
+  if (!name || path.isAbsolute(name) || name.includes('\\')) return null;
+  const file = path.resolve(root, name);
+  if (!file.startsWith(root + path.sep)) return null;
+  return statSync(file, { throwIfNoEntry: false })?.isFile() ? file : null;
 }
 
 export function matchManagedAssetImport(
@@ -30,8 +26,7 @@ export function matchManagedAssetImport(
   file: string,
 ) {
   return (specifier: string) => {
-    if (specifier === assetPath || specifier.startsWith(`${assetPath}?`)) return true;
     const resolved = resolveManagedAssetImport(ctx, slideId, specifier);
-    return resolved === file || (resolved === null && specifier.startsWith(`${assetPath}#`));
+    return resolved ? resolved === file : specifier.split(/[?#]/, 1)[0] === assetPath;
   };
 }

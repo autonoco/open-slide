@@ -2,6 +2,7 @@ import buildManifest from 'virtual:open-slide/folders';
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import type { Folder, FolderIcon, FoldersManifest } from './sdk';
+import { offerSlidePublication } from './slide-publication';
 
 const EMPTY: FoldersManifest = { folders: [], assignments: {} };
 
@@ -65,7 +66,11 @@ function asFolder(value: unknown): Folder {
 }
 
 async function patchSlideName(slideId: string, name: string): Promise<void> {
-  await request('PATCH', `/__slides/${slideId}`, { name });
+  const reply = await requestJson<{ published?: boolean }>('PATCH', `/__slides/${slideId}`, {
+    name,
+  });
+  if (reply.published === false)
+    offerSlidePublication(slideId, 'Title saved. Publication is pending.');
 }
 
 async function duplicateSlideReq(slideId: string, newId?: string): Promise<string> {
@@ -78,9 +83,45 @@ async function duplicateSlideReq(slideId: string, newId?: string): Promise<strin
   return body.slideId;
 }
 
-async function deleteSlideReq(slideId: string) {
-  const result = await requestJson<{ cleanupPending?: boolean }>('DELETE', `/__slides/${slideId}`);
+const RETIREMENT_STORAGE_PREFIX = 'open-slide-retirement:';
+
+async function deleteSlideReq(slideId: string, retry = false) {
+  const key = `${RETIREMENT_STORAGE_PREFIX}${slideId}`;
+  const path = `/__slides/${encodeURIComponent(slideId)}${retry ? '?retirement=pending' : ''}`;
+  const res = await fetch(path, { method: 'DELETE' });
+  const result = (await res.json()) as {
+    error?: string;
+    retirementPending?: boolean;
+    cleanupPending?: boolean;
+  };
+  if (res.status === 503 && result.retirementPending) {
+    sessionStorage.setItem(key, slideId);
+    offerPendingRetirement(slideId);
+    return false;
+  }
+  if (res.ok || (retry && res.status === 409)) sessionStorage.removeItem(key);
+  if (!res.ok) throw new Error(result.error ?? `DELETE ${path} ${res.status}`);
   return result.cleanupPending === true;
+}
+
+function offerPendingRetirement(slideId: string) {
+  toast.warning('Slide taken offline. Its saved files are still on disk.', {
+    id: `${RETIREMENT_STORAGE_PREFIX}${slideId}`,
+    duration: Infinity,
+    action: {
+      label: 'Retry deletion',
+      onClick: async () => {
+        try {
+          if (await deleteSlideReq(slideId, true)) offerRetiredCleanup(slideId);
+        } catch (error) {
+          toast.error(String((error as Error).message));
+          if (sessionStorage.getItem(`${RETIREMENT_STORAGE_PREFIX}${slideId}`)) {
+            offerPendingRetirement(slideId);
+          }
+        }
+      },
+    },
+  });
 }
 
 function offerRetiredCleanup(slideId: string) {
@@ -159,6 +200,16 @@ export function useFolders(): UseFoldersResult {
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const key = sessionStorage.key(i);
+      if (!key?.startsWith(RETIREMENT_STORAGE_PREFIX)) continue;
+      const slideId = sessionStorage.getItem(key);
+      if (slideId) offerPendingRetirement(slideId);
+    }
   }, []);
 
   useEffect(() => {

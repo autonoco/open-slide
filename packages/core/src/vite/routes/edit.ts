@@ -73,7 +73,6 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
   const {
     entry: sourceFile,
     readPublished,
-    publish,
     publishSaved,
   } = slideSource(ctx.slidesRoot, sourceRoot);
   const withEditorLock = <T>(file: string, action: () => Promise<T>) => {
@@ -96,7 +95,9 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     server.middlewares.use(async (req, res, next) => {
       if (req.method !== 'GET' || !req.headers.accept?.includes('text/html')) return next();
       const path = new URL(req.url ?? '/', 'http://local').pathname;
-      const slideId = /^\/s\/([A-Za-z0-9_-]+)\/?$/.exec(path)?.[1];
+      const base = server.config.base.replace(/\/$/, '');
+      if (!path.startsWith(`${base}/`)) return next();
+      const slideId = /^\/s\/([A-Za-z0-9_-]+)\/?$/.exec(path.slice(base.length))?.[1];
       const file = slideId && sourceFile(slideId);
       if (!file || !slideId) return next();
       const site = req.headers['sec-fetch-site'];
@@ -106,10 +107,11 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
       try {
         const stale = await withEditorLock(file, async () => {
           const source = await readSlideSource(file);
-          if (source === null || (await publishSaved(server, slideId, source))) return false;
-          return (await readPublished(slideId)) !== null;
+          if (source === null || (await publishSaved(server, slideId, source))) return null;
+          const served = await readPublished(slideId);
+          return served === null ? null : editorSourceRevision(served);
         });
-        if (stale) res.appendHeader('Server-Timing', 'open-slide-stale');
+        if (stale) res.appendHeader('Server-Timing', `open-slide-stale;desc="${stale}"`);
         next();
       } catch (error) {
         next(error);
@@ -143,6 +145,13 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     return revision !== editorSourceRevision(source);
   }
 
+  async function staleEditError(slideId: string, source: string, recover: boolean) {
+    if (recover && !(await publishSaved(server, slideId, source))) {
+      return 'The slide changed, and its saved version could not be published. Retry after publication is restored.';
+    }
+    return 'The slide changed. Wait for the updated slide before saving.';
+  }
+
   server.middlewares.use('/__edit', async (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://local');
     const method = req.method ?? 'GET';
@@ -165,9 +174,8 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           if (source === null) return json(res, 404, { error: 'slide not found' });
 
           if (staleSource(source, body.baseRevision)) {
-            if (typeof body.baseRevision === 'string') await publish(server, slideId, source);
             return json(res, 409, {
-              error: 'The slide changed. Wait for the updated slide before saving.',
+              error: await staleEditError(slideId, source, typeof body.baseRevision === 'string'),
             });
           }
           const edits = resolveEditorTargets(source, [
@@ -267,10 +275,12 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
           if (staleSource(source, body.baseRevision)) {
-            if (!body.dryRun && typeof body.baseRevision === 'string')
-              await publish(server, slideId, source);
             return json(res, 409, {
-              error: 'The slide changed. Wait for the updated slide before saving.',
+              error: await staleEditError(
+                slideId,
+                source,
+                !body.dryRun && typeof body.baseRevision === 'string',
+              ),
             });
           }
           const edits = resolveEditorTargets(source, requestedEdits);

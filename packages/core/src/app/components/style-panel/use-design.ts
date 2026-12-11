@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DesignSystem } from '../../lib/design';
+import { offerSlidePublication } from '../../lib/slide-publication';
 
 type FetchedState = {
   design: DesignSystem | null;
@@ -67,9 +68,13 @@ export function useDesign(slideId: string): UseDesignReturn {
         error?: string;
         design?: DesignSystem;
         created?: boolean;
+        published?: boolean;
       };
       if (!res.ok || !body.ok) {
         return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+      }
+      if (body.published === false) {
+        offerSlidePublication(id, 'Design saved. Publication is pending.');
       }
       if (body.design) {
         setState((s) => ({

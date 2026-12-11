@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { ViteDevServer } from 'vite';
@@ -5,6 +6,7 @@ import { addPageInSource, duplicatePageInSource } from '../../editing/page-ops.t
 import {
   createBlankSlideDir,
   duplicateSlideDir,
+  markPageOrder,
   PAGE_ALIGNED_EXPORTS,
   type PageAlignedExport,
   pageLayoutOfSource,
@@ -19,7 +21,6 @@ import {
 } from '../../editing/slide-ops.ts';
 import { readManifest, writeManifest } from '../../files/folders.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
-import { editorSourceRevision } from '../editor-actions.ts';
 import { withFileLock } from '../file-lock.ts';
 import { invalidateSlidesModule } from '../open-slide-plugin.ts';
 import { recordWrite } from '../recent-writes.ts';
@@ -86,6 +87,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
   const currentPageLayout =
     (slideId: string, visibleRevision: string | string[] | undefined) => async (saved: string) => {
       const stale = 'The page layout changed. Reload the slide before editing its pages.';
+      if (ctx.editorActionBroadcasts && typeof visibleRevision !== 'string') return stale;
       const served = publication ? await source.readPublished(slideId) : saved;
       if (served === null) return 'The published slide is unavailable.';
       if (pageLayoutOfSource(saved) !== pageLayoutOfSource(served)) {
@@ -94,7 +96,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         }
         return stale;
       }
-      if (visibleRevision !== undefined && visibleRevision !== editorSourceRevision(served)) {
+      if (ctx.editorActionBroadcasts && visibleRevision !== pageLayoutOfSource(served)) {
         return stale;
       }
     };
@@ -158,10 +160,13 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
                 error: `could not reorder pages — \`${aligned.invalid}\` export has an unexpected shape`,
               };
             }
-            return { ok: true, source: aligned.source };
+            const saved = order.some((from, to) => from !== to)
+              ? markPageOrder(aligned.source, randomUUID())
+              : aligned.source;
+            return { ok: true, source: saved };
           },
           publish(slideId),
-          currentPageLayout(slideId, req.headers['x-open-slide-revision']),
+          currentPageLayout(slideId, req.headers['x-open-slide-page-layout']),
         );
         if (!result.ok) return json(res, result.status, { error: result.error });
         return json(res, 200, {
@@ -230,7 +235,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             return { ok: true, source: aligned.source };
           },
           publish(slideId),
-          currentPageLayout(slideId, req.headers['x-open-slide-revision']),
+          currentPageLayout(slideId, req.headers['x-open-slide-page-layout']),
         );
         if (!result.ok) return json(res, result.status, { error: result.error });
         return json(res, 200, {
@@ -284,6 +289,25 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         });
         if (!duplicated.ok) return json(res, duplicated.status, { error: duplicated.error });
         return json(res, 200, { ok: true, slideId: duplicated.slideId });
+      }
+
+      const publishMatch = url.pathname.match(/^\/([a-z0-9_-]+)\/publish$/i);
+      if (publishMatch && method === 'POST' && publication) {
+        const requestCheck = validateMutationRequest(req);
+        if (!requestCheck.ok) return json(res, requestCheck.status, { error: requestCheck.error });
+        const slideId = publishMatch[1];
+        const entry = source.entry(slideId);
+        if (!entry) return json(res, 400, { error: 'invalid slideId' });
+        return await lifecycle(() =>
+          withFileLock(entry, async () => {
+            const saved = await readSlideSource(entry);
+            if (saved === null) return json(res, 404, { error: 'slide not found' });
+            if (!(await source.publishSaved(server, slideId, saved))) {
+              return json(res, 503, { error: 'The saved slide could not be published.' });
+            }
+            return json(res, 200, { ok: true });
+          }),
+        );
       }
 
       const retiredMatch = url.pathname.match(/^\/([a-z0-9_-]+)\/retired$/i);
@@ -366,6 +390,17 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         return await lifecycle(() =>
           withFileLock(entry, async () => {
             if (publication && ctx.editorActionSourceRoot) {
+              if (url.searchParams.get('retirement') === 'pending') {
+                const live = await fs
+                  .lstat(path.join(ctx.slidesRoot, slideId, 'index.tsx'))
+                  .catch((error) => {
+                    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+                    throw error;
+                  });
+                if (live || !(await source.hasRetired(slideId))) {
+                  return json(res, 409, { error: 'This slide has no pending deletion.' });
+                }
+              }
               // Keep local assets recoverable until deletion of the authoring copy succeeds.
               await source.retirePublished(slideId);
               if (!(await rmSlideDir(ctx.editorActionSourceRoot, slideId))) {

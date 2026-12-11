@@ -16,7 +16,10 @@ import { IconTooltip } from '@/components/icon-tooltip';
 import { Button } from '@/components/ui/button';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { TooltipTrigger } from '@/components/ui/tooltip';
-import { EDITOR_ACTION_TARGET_ATTR } from '@/lib/editor-action-protocol';
+import {
+  EDITOR_ACTION_REVISION_ATTR,
+  EDITOR_ACTION_TARGET_ATTR,
+} from '@/lib/editor-action-protocol';
 import { findSlideSource, findSourceScopes } from '@/lib/inspector/fiber';
 import {
   appendTextEdit,
@@ -55,6 +58,10 @@ import {
   snapshotBuckets,
 } from './pending-edits';
 
+function bucketKey(location: string, revision?: string): string {
+  return `${location}:${revision ?? ''}`;
+}
+
 function rebaseSavedTargets(
   buckets: Map<string, Bucket>,
   root: Element,
@@ -70,7 +77,7 @@ function rebaseSavedTargets(
     if (!anchor || compiledEditorRevision(anchor) !== revision) continue;
     const site = findSlideSource(anchor, slideId);
     if (!site) continue;
-    const nextKey = `${site.line}:${site.column}`;
+    const nextKey = bucketKey(`${site.line}:${site.column}`, revision);
     if (nextKey !== key && buckets.has(nextKey)) continue;
     bucket.line = site.line;
     bucket.column = site.column;
@@ -193,7 +200,8 @@ function retainPreview(slideId: string, key: string, bucket: Bucket) {
     saved = new Map();
     savedPreviews.set(slideId, saved);
   }
-  const previous = saved.get(key) ?? createBucket(bucket.line, bucket.column);
+  const previous =
+    saved.get(key) ?? createBucket(bucket.line, bucket.column, bucket.sourceRevision);
   for (const [key, value] of bucket.styleOps) previous.styleOps.set(key, value);
   for (const [key, value] of bucket.attrOps) previous.attrOps.set(key, value);
   for (const [key, value] of bucket.textTargets) previous.textTargets.set(key, value);
@@ -591,6 +599,7 @@ export function InspectorProvider({
   const history = useHistory();
 
   const pendingRef = useRef<Map<string, Bucket>>(new Map());
+  const replayBufferedRef = useRef<(() => void) | null>(null);
   const inlineBaselinesRef = useRef(
     new WeakMap<HTMLElement, { text: string; html: TextDomSnapshot }>(),
   );
@@ -713,12 +722,13 @@ export function InspectorProvider({
       ops: EditOp[],
       revision = compiledEditorRevision(anchor),
     ) => {
-      const key = `${line}:${column}`;
+      const key = bucketKey(`${line}:${column}`, revision);
       let bucket = pendingRef.current.get(key);
       if (!bucket) {
         bucket = createBucket(line, column, revision);
         pendingRef.current.set(key, bucket);
       }
+      if (anchor && compiledEditorRevision(anchor) !== revision) anchor = null;
       const style = (anchor?.style ?? {}) as unknown as Record<string, string>;
       // Every key is read before any is written: clearing a shorthand such as
       // `background` also clears the longhands a later op in the batch sets.
@@ -818,7 +828,7 @@ export function InspectorProvider({
 
   const snapshotForOps = useCallback(
     (line: number, column: number, anchor: HTMLElement, ops: EditOp[]): Snap[] => {
-      const key = `${line}:${column}`;
+      const key = bucketKey(`${line}:${column}`, compiledEditorRevision(anchor));
       const bucket = pendingRef.current.get(key);
       const style = anchor.style as unknown as Record<string, string>;
       const snaps: Snap[] = [];
@@ -888,7 +898,7 @@ export function InspectorProvider({
       recreate = false,
       revision = compiledEditorRevision(),
     ) => {
-      const key = `${line}:${column}`;
+      const key = bucketKey(`${line}:${column}`, revision);
       let bucket = pendingRef.current.get(key);
       if (!bucket && recreate) {
         bucket = createBucket(line, column, revision);
@@ -897,7 +907,8 @@ export function InspectorProvider({
       if (!bucket) return;
       // Style/attr snaps share the loc-level anchor (first match);
       // text snaps look up their per-instance node below.
-      const sharedAnchor = findAnchor(line, column);
+      const match = findAnchor(line, column);
+      const sharedAnchor = compiledEditorRevision(match) === revision ? match : null;
       const sharedStyle = (sharedAnchor?.style ?? {}) as unknown as Record<string, string>;
       for (const snap of snaps) {
         if (snap.kind === 'style') {
@@ -923,7 +934,11 @@ export function InspectorProvider({
           if (snap.steps.length) bucket.textEdits.set(snap.instanceId, snap.steps);
           else bucket.textEdits.delete(snap.instanceId);
           const html = bucket.origHtmls.get(snap.instanceId);
-          if (textAnchor?.isConnected && html !== undefined) {
+          if (
+            textAnchor?.isConnected &&
+            compiledEditorRevision(textAnchor) === revision &&
+            html !== undefined
+          ) {
             replayDomTextEdits(textAnchor, html, snap.steps);
           }
         } else if (snap.kind === 'attr') {
@@ -1068,7 +1083,7 @@ export function InspectorProvider({
   // `.map()` items and reused components all disappear on save.
   const setRemovedRaw = useCallback(
     (line: number, column: number, removed: boolean, revision?: string) => {
-      const key = `${line}:${column}`;
+      const key = bucketKey(`${line}:${column}`, revision);
       let bucket = pendingRef.current.get(key);
       if (!bucket) {
         if (!removed) return;
@@ -1077,8 +1092,10 @@ export function InspectorProvider({
       }
       bucket.removed = removed;
       const root = document.querySelector<HTMLElement>('[data-inspector-root]');
-      for (const el of root?.querySelectorAll(`[data-slide-loc="${key}"]`) ?? []) {
-        el.toggleAttribute(REMOVED_ATTR, removed);
+      for (const el of root?.querySelectorAll<HTMLElement>(
+        `[data-slide-loc="${line}:${column}"]`,
+      ) ?? []) {
+        if (compiledEditorRevision(el) === revision) el.toggleAttribute(REMOVED_ATTR, removed);
       }
       if (bucketIsEmpty(bucket)) pendingRef.current.delete(key);
       refreshCount();
@@ -1092,7 +1109,7 @@ export function InspectorProvider({
       const unique = new Map<string, SelectedTarget>();
       for (const target of independentTargets(targets)) {
         const hit = findSlideSource(target.anchor, slideId, { hostOnly: true }) ?? target;
-        const key = `${hit.line}:${hit.column}`;
+        const key = bucketKey(`${hit.line}:${hit.column}`, compiledEditorRevision(hit.anchor));
         if (!pendingRef.current.get(key)?.removed) unique.set(key, hit);
       }
       const removed = [...unique.values()].map((target) => ({
@@ -1170,7 +1187,7 @@ export function InspectorProvider({
           pending.push({
             bucket,
             seq: op.seq,
-            property: `${slideId}\n${line}:${column}\nstyle:${k}`,
+            property: `${slideId}\n${bucketKey(`${line}:${column}`, bucket.sourceRevision)}\nstyle:${k}`,
             edit: {
               line,
               column,
@@ -1185,7 +1202,7 @@ export function InspectorProvider({
           pending.push({
             bucket,
             seq: op.seq,
-            property: `${slideId}\n${line}:${column}\nattr:${attr}`,
+            property: `${slideId}\n${bucketKey(`${line}:${column}`, bucket.sourceRevision)}\nattr:${attr}`,
             edit: {
               line,
               column,
@@ -1318,6 +1335,7 @@ export function InspectorProvider({
               bucket.savedTarget = { id, revision: response.editorActions.revision };
             }
           }
+          replayBufferedRef.current?.();
         }
         refreshCount();
         if (failures.length > 0) {
@@ -1448,7 +1466,7 @@ export function InspectorProvider({
     const root = document.querySelector<HTMLElement>('[data-inspector-root]');
     for (const b of pendingRef.current.values()) {
       const sharedEl = root?.querySelector<HTMLElement>(`[data-slide-loc="${b.line}:${b.column}"]`);
-      if (sharedEl) {
+      if (sharedEl && compiledEditorRevision(sharedEl) === b.sourceRevision) {
         const style = sharedEl.style as unknown as Record<string, string>;
         for (const [k, v] of b.origStyle) style[k] = v;
         for (const [attr, value] of b.origAttrs) {
@@ -1460,12 +1478,14 @@ export function InspectorProvider({
       for (const [instanceId, html] of b.origHtmls) {
         const textEl =
           root?.querySelector<HTMLElement>(`[${INSTANCE_ID_ATTR}="${instanceId}"]`) ?? null;
-        if (textEl?.isConnected) textEl.innerHTML = html.html;
+        if (textEl?.isConnected && compiledEditorRevision(textEl) === b.sourceRevision)
+          textEl.innerHTML = html.html;
       }
       for (const [instanceId, orig] of b.origTexts) {
         const textEl =
           root?.querySelector<HTMLElement>(`[${INSTANCE_ID_ATTR}="${instanceId}"]`) ?? null;
-        if (textEl?.isConnected) setEditableText(textEl, orig.value);
+        if (textEl?.isConnected && compiledEditorRevision(textEl) === b.sourceRevision)
+          setEditableText(textEl, orig.value);
       }
     }
     for (const el of root?.querySelectorAll(`[${REMOVED_ATTR}]`) ?? []) {
@@ -1520,13 +1540,8 @@ export function InspectorProvider({
     const applyBuffered = (el: HTMLElement, buckets: Map<string, Bucket>) => {
       const loc = el.dataset.slideLoc;
       if (!loc) return;
-      const bucket = buckets.get(loc);
-      if (
-        !bucket ||
-        (bucket.sourceRevision !== undefined &&
-          bucket.sourceRevision !== compiledEditorRevision(el))
-      )
-        return;
+      const bucket = buckets.get(bucketKey(loc, compiledEditorRevision(el)));
+      if (!bucket) return;
       const style = el.style as unknown as Record<string, string>;
       for (const [key, op] of bucket.styleOps) {
         const v = op.value ?? '';
@@ -1556,6 +1571,7 @@ export function InspectorProvider({
             );
             const anchor = stamped ?? findRememberedTarget(root, target.canvasPath);
             if (!anchor || anchor.tagName !== target.anchor.tagName) continue;
+            if (bucket.sourceRevision !== compiledEditorRevision(anchor)) continue;
             const steps = bucket.textEdits.get(instanceId) ?? [];
             const html = bucket.origHtmls.get(instanceId);
             if (!html) continue;
@@ -1577,7 +1593,7 @@ export function InspectorProvider({
             // Native editing can mutate child nodes before its input event updates the buffer.
             if (!anchor.isContentEditable) replayDomTextEdits(anchor, html, steps);
           }
-          const nextKey = `${bucket.line}:${bucket.column}`;
+          const nextKey = bucketKey(`${bucket.line}:${bucket.column}`, bucket.sourceRevision);
           if (nextKey !== key) relocations.push({ key, nextKey, bucket });
         }
         let moved = true;
@@ -1600,7 +1616,7 @@ export function InspectorProvider({
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['data-slide-loc'],
+        attributeFilter: ['data-slide-loc', EDITOR_ACTION_REVISION_ATTR],
       });
     };
 
@@ -1610,9 +1626,13 @@ export function InspectorProvider({
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['data-slide-loc'],
+      attributeFilter: ['data-slide-loc', EDITOR_ACTION_REVISION_ATTR],
     });
-    return () => observer?.disconnect();
+    replayBufferedRef.current = replayAll;
+    return () => {
+      replayBufferedRef.current = null;
+      observer?.disconnect();
+    };
   }, [pageIndex, slideId]);
 
   useEffect(() => {
@@ -1662,7 +1682,7 @@ export function InspectorProvider({
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['data-slide-loc'],
+      attributeFilter: ['data-slide-loc', EDITOR_ACTION_REVISION_ATTR],
     });
     return () => observer.disconnect();
   }, [selection, setSelection, slideId]);

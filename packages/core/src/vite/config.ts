@@ -20,6 +20,7 @@ import { locTagsPlugin } from './loc-tags-plugin.ts';
 import { notesPlugin } from './notes-plugin.ts';
 import { loadUserConfig, type OpenSlideConfig, openSlidePlugin } from './open-slide-plugin.ts';
 import { publishedPreviewsPlugin } from './published-previews-plugin.ts';
+import { canonicalDirectory } from './routes/context.ts';
 import { serverInfoPlugin } from './server-info-plugin.ts';
 import { themesPlugin } from './themes-plugin.ts';
 
@@ -85,6 +86,14 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
   const bundledDev = opts.mode === 'serve' && opts.bundledDev === true;
   const editorActionBroadcasts = opts.mode === 'serve' && opts.editorActionBroadcasts === true;
   const editorActionSourceDir = editorActionBroadcasts ? opts.editorActionSourceDir : undefined;
+  const authoringDeny = editorActionSourceDir
+    ? [
+        ...new Set([
+          path.resolve(userCwd, editorActionSourceDir),
+          canonicalDirectory(path.resolve(userCwd, editorActionSourceDir)),
+        ]),
+      ].map((directory) => `${fg.convertPathToPattern(directory)}/**`)
+    : [];
   const editorActionRelay = editorActionBroadcasts ? opts.editorActionRelay : undefined;
   const slideEntry = new RegExp(
     `^${normalizePath(slidesAbs).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/[^/]+/index\\.[jt]sx?$`,
@@ -112,7 +121,7 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
       tailwindcss(),
       openSlidePlugin({ userCwd, config, coreVersion: CORE_VERSION }),
       themesPlugin({ userCwd, config }),
-      designPlugin({ userCwd }),
+      designPlugin({ userCwd, slidesDir, editorActionSourceDir }),
       apiPlugin({
         userCwd,
         slidesDir,
@@ -200,7 +209,7 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
       ...(config.allowedHosts !== undefined ? { allowedHosts: config.allowedHosts } : {}),
       fs: {
         allow: [APP_ROOT, ...RUNTIME_ASSET_ROOTS, userCwd, slidesAbs, themesAbs, assetsAbs],
-        deny: FS_DENY,
+        deny: [...FS_DENY, ...authoringDeny],
       },
     },
     build: {

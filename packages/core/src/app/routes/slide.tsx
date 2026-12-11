@@ -115,11 +115,11 @@ import {
   exportSlideAsPptx,
   type PptxExportProgress,
 } from '../lib/export-pptx';
-import { compiledEditorRevision } from '../lib/inspector/use-editor';
 import { changeNotesPages, PageChangeRejected } from '../lib/inspector/use-notes';
 import type { SlideModule } from '../lib/sdk';
 import { embedCode, embedUrl } from '../lib/share-links';
 import { getPageError, usePageErrorsVersion } from '../lib/slide-errors';
+import { offerSlidePublication } from '../lib/slide-publication';
 import { usePrefersReducedMotion } from '../lib/use-prefers-reduced-motion';
 import { useSlideModule } from '../lib/use-slide-module';
 
@@ -195,10 +195,14 @@ export function Slide() {
   const slideViewportRef = useRef<HTMLElement>(null);
   const t = useLocale();
   const [navigation] = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[];
+  const base = new URL(import.meta.env.BASE_URL, window.location.origin).pathname;
+  const staleNavigation =
+    navigation && new URL(navigation.name).pathname.replace(/\/$/, '') === `${base}s/${slideId}`
+      ? navigation.serverTiming?.find((metric) => metric.name === 'open-slide-stale')
+      : undefined;
+  const publishedRevision = slide?.__openSlideEditor?.revision;
   const openedStale =
-    navigation &&
-    new URL(navigation.name).pathname.replace(/\/$/, '') === `/s/${slideId}` &&
-    navigation.serverTiming?.some((metric) => metric.name === 'open-slide-stale');
+    staleNavigation && (!publishedRevision || publishedRevision === staleNavigation.description);
 
   const isMobile = useIsMobile();
   const compactToolbar = useMediaQuery('(max-width: 1023.98px)');
@@ -335,7 +339,7 @@ export function Slide() {
         const at = indexRef.current;
         const next = plan(before.map((_, i) => i));
         if (!next) return null;
-        const visibleRevision = compiledEditorRevision();
+        const visibleLayout = slide?.__openSlideEditor?.layout;
         const moved = next.order.map((i) => before[i] ?? PendingPage);
         const position = next.order.indexOf(at);
         const nextIndex = position < 0 ? Math.min(at, next.order.length - 1) : position;
@@ -345,7 +349,7 @@ export function Slide() {
             setDeck({ slideId, pages: moved });
             if (nextIndex !== at) showPage(nextIndex);
             const headers = new Headers(next.init.headers);
-            if (visibleRevision) headers.set('x-open-slide-revision', visibleRevision);
+            if (visibleLayout) headers.set('x-open-slide-page-layout', visibleLayout);
             const res = await fetch(next.request, { ...next.init, headers });
             const body = (await res.json().catch(() => ({ error: res.statusText }))) as {
               error?: string;
@@ -358,7 +362,7 @@ export function Slide() {
               throw new Error(message);
             }
             if (body.published === false && routedRef.current === slideId) {
-              window.location.reload();
+              offerSlidePublication(slideId, 'Page changes saved. Publication is pending.');
             }
             return body.layout;
           },
@@ -368,7 +372,7 @@ export function Slide() {
           },
         };
       }),
-    [slideId, showPage],
+    [slideId, showPage, slide],
   );
 
   const reorderPage = useCallback(

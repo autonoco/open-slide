@@ -416,11 +416,15 @@ export function updateMetaTitleInSource(source: string, title: string): string |
 }
 
 type ArrayElementRange = { start: number; end: number };
+const PAGE_ORDER_MARKER = /^ @open-slide-page-order ([0-9a-f-]{36})$/;
 
-function findDefaultExportArray(
-  source: string,
-): { elements: ArrayElementRange[]; arrayStart: number; arrayEnd: number } | null {
-  let ast: unknown;
+function findDefaultExportArray(source: string): {
+  elements: ArrayElementRange[];
+  arrayStart: number;
+  arrayEnd: number;
+  orderMarker?: { id: string; start: number; end: number };
+} | null {
+  let ast: ReturnType<typeof babelParse>;
   try {
     ast = babelParse(source, {
       sourceType: 'module',
@@ -430,25 +434,40 @@ function findDefaultExportArray(
   } catch {
     return null;
   }
-  const body = (ast as { program?: { body?: Array<Record<string, unknown>> } }).program?.body ?? [];
-  for (const node of body) {
-    if (node.type !== 'ExportDefaultDeclaration') continue;
-    let inner = node.declaration as Record<string, unknown> | undefined;
-    while (inner && (inner.type === 'TSAsExpression' || inner.type === 'TSSatisfiesExpression')) {
-      inner = inner.expression as Record<string, unknown> | undefined;
+  let orderMarker: { id: string; start: number; end: number } | undefined;
+  for (const comment of ast.comments ?? []) {
+    if (comment.type !== 'CommentLine' || comment.start == null || comment.end == null) continue;
+    const id = PAGE_ORDER_MARKER.exec(comment.value)?.[1];
+    if (id) {
+      orderMarker = { id, start: comment.start, end: comment.end };
+      break;
     }
-    if (inner?.type !== 'ArrayExpression') return null;
-    const arrayStart = inner.start as number;
-    const arrayEnd = inner.end as number;
-    const rawElements = (inner.elements as Array<Record<string, unknown> | null>) ?? [];
+  }
+  for (const node of ast.program.body) {
+    if (node.type !== 'ExportDefaultDeclaration') continue;
+    let inner = node.declaration;
+    while (inner.type === 'TSAsExpression' || inner.type === 'TSSatisfiesExpression') {
+      inner = inner.expression;
+    }
+    if (inner.type !== 'ArrayExpression' || inner.start == null || inner.end == null) return null;
+    const arrayStart = inner.start;
+    const arrayEnd = inner.end;
+    const rawElements = inner.elements;
     const elements: ArrayElementRange[] = [];
     for (const el of rawElements) {
       if (!el || typeof el.start !== 'number' || typeof el.end !== 'number') return null;
       elements.push({ start: el.start as number, end: el.end as number });
     }
-    return { elements, arrayStart, arrayEnd };
+    return { elements, arrayStart, arrayEnd, orderMarker };
   }
   return null;
+}
+
+export function markPageOrder(source: string, id: string): string {
+  const old = findDefaultExportArray(source)?.orderMarker;
+  const marker = `// @open-slide-page-order ${id}`;
+  if (old) return source.slice(0, old.start) + marker + source.slice(old.end);
+  return `${source}${source.endsWith('\n') ? '' : '\n'}${marker}\n`;
 }
 
 // Notes are stored by page index, so a save names the page list it was made
@@ -456,7 +475,10 @@ function findDefaultExportArray(
 export function pageLayoutOfSource(source: string): string {
   const found = findDefaultExportArray(source);
   const pages = found ? found.elements.map((el) => source.slice(el.start, el.end)) : null;
-  return createHash('sha1').update(JSON.stringify(pages)).digest('hex').slice(0, 16);
+  return createHash('sha1')
+    .update(JSON.stringify([pages, found?.orderMarker?.id]))
+    .digest('hex')
+    .slice(0, 16);
 }
 
 /**

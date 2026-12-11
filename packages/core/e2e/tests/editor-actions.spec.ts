@@ -94,7 +94,7 @@ test('replaying removal after a rebuilt source rejects the old coordinates', asy
   await expect(headline).not.toHaveAttribute('data-osd-removed');
   await headline.evaluate((element) => element.setAttribute('data-slide-edit-revision', 'rebuilt'));
   await page.keyboard.press('ControlOrMeta+Shift+z');
-  await expect(headline).toHaveAttribute('data-osd-removed');
+  await expect(headline).not.toHaveAttribute('data-osd-removed');
 
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByText(/The slide changed while these edits were pending/)).toBeVisible();
@@ -182,7 +182,76 @@ test('warns when opening the last published slide after a refresh failure', asyn
   await expect(warning).toHaveCount(0);
 });
 
-test('a newer style edit survives its own save and follows the rebuilt target', async ({
+test('retrying publication leaves a pending formatting draft in the editor', async ({ page }) => {
+  let adds = 0;
+  await page.route('**/__slides/edit-target/pages/0/add', async (route) => {
+    adds++;
+    await route.fulfill({ json: { ok: true, published: false, layout: 'saved-page-layout' } });
+  });
+  await page.route('**/__slides/edit-target/publish', (route) =>
+    route.fulfill({ json: { ok: true } }),
+  );
+  await openSlide(page, 'edit-target');
+  const headline = editorCanvas(page).getByText('Editable headline', { exact: true });
+  await headline.click();
+  const opacity = page.locator('aside[data-inspector-ui]').getByLabel('Opacity', { exact: true });
+  await opacity.fill('65');
+  await opacity.press('Enter');
+  await page.getByRole('button', { name: 'New page', exact: true }).click();
+  await expect(page.getByText('Page changes saved. Publication is pending.')).toBeVisible();
+  await expect(headline).toHaveCSS('opacity', '0.65');
+  await page.getByRole('button', { name: 'Retry publication' }).click();
+  await expect(page.getByText('Slide published.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'Go to page 1' }).click();
+  await expect(headline).toHaveCSS('opacity', '0.65');
+  expect(adds).toBe(1);
+});
+
+test('a fresh module clears the stale navigation warning without a page reload', async ({
+  page,
+}) => {
+  await page.route('**/s/edit-target', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      headers: { ...response.headers(), 'server-timing': 'open-slide-stale;desc="stale"' },
+    });
+  });
+  await page.route('**/@id/__x00__virtual:open-slide/slides', async (route) => {
+    const response = await route.fetch();
+    const code = (await response.text()).replace(
+      'export async function loadSlide(id)',
+      'async function originalLoadSlide(id)',
+    );
+    await route.fulfill({
+      response,
+      body: `${code}
+        let revision = 'stale';
+        window.addEventListener('open-slide:bundled-slide-changed', () => { revision = 'fresh' });
+        export async function loadSlide(id) {
+          const slide = await originalLoadSlide(id);
+          return { ...slide, __openSlideEditor: { revision, layout: 'test' } };
+        }
+      `,
+    });
+  });
+  await openSlide(page, 'edit-target');
+  const warning = page.getByText('Showing the last published slide.', { exact: false });
+  await expect(warning).toBeVisible();
+  await page.evaluate(() => {
+    document.documentElement.dataset.staleTest = 'same-document';
+    window.dispatchEvent(
+      new CustomEvent('open-slide:bundled-slide-changed', {
+        detail: { slideIds: ['edit-target'] },
+      }),
+    );
+  });
+  await expect(warning).toHaveCount(0);
+  await expect(page.locator('html')).toHaveAttribute('data-stale-test', 'same-document');
+});
+
+test('a delayed save receipt replays only the newer edit for its own rebuilt target', async ({
   page,
 }) => {
   await openSlide(page, 'edit-target');
@@ -230,23 +299,38 @@ test('a newer style edit survives its own save and follows the rebuilt target', 
   const firstWrite = page.waitForRequest('**/__edit/batch');
   await save.click();
   await firstWrite;
+  const body = editorCanvas(page).getByText('Rebuilt body slot', { exact: true });
   try {
     await opacity.fill('65');
     await opacity.press('Enter');
+    await headline.evaluate((el) => {
+      const relocated = el.cloneNode(true) as HTMLElement;
+      relocated.setAttribute('data-slide-edit-revision', 'saved');
+      relocated.setAttribute('data-slide-loc', '30:4');
+      relocated.style.opacity = '0.5';
+      el.after(relocated);
+      el.setAttribute('data-slide-edit-id', 'body');
+      el.setAttribute('data-slide-edit-revision', 'saved');
+      el.textContent = 'Rebuilt body slot';
+      el.style.opacity = '';
+    });
+    await opacity.fill('75');
+    await opacity.press('Enter');
+    await expect(headline).toHaveCSS('opacity', '0.5');
+    await expect(body).toHaveCSS('opacity', '0.75');
   } finally {
     releaseFirst();
   }
+  await expect(headline).toHaveCSS('opacity', '0.65');
+  await expect(body).toHaveCSS('opacity', '0.75');
   await expect(save).toBeEnabled();
-  await headline.evaluate((el) => {
-    el.setAttribute('data-slide-edit-revision', 'saved');
-    el.setAttribute('data-slide-loc', '30:4');
-  });
   const secondWrite = page.waitForRequest('**/__edit/batch');
   await save.click();
   expect((await secondWrite).postDataJSON()).toMatchObject({
     baseRevision: 'saved',
     edits: [
       { line: 30, column: 4, editorTarget: 'headline', ops: [{ key: 'opacity', value: '0.65' }] },
+      { editorTarget: 'body', ops: [{ key: 'opacity', value: '0.75' }] },
     ],
   });
 });

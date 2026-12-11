@@ -31,7 +31,7 @@ export type ApiPluginOptions = {
   editorActionRelay?: EditorActionRelay;
 };
 
-function canonicalDirectory(directory: string): string {
+export function canonicalDirectory(directory: string): string {
   try {
     return realpathSync(directory);
   } catch (error) {

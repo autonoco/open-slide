@@ -461,7 +461,7 @@ export const en: Locale = {
     deleteAssetDescription: 'Delete {name}? Imports referencing this file in the slide will break.',
     deleteAssetInUseDescription: '{name} is used in {count} place(s) across {slides} slide(s).',
     deleteAssetManualHint:
-      'Remove or replace the asset references and imports in the listed slides before deleting this file.',
+      'Fix any syntax errors and remove or replace the asset references and imports in the listed slides before deleting this file.',
     deleteAssetInUseHint: 'Deleting will revert these usages back to image placeholders.',
     deleteAndRevert: 'Delete & revert',
     toastRevertFailed: "Couldn't revert usage in {slideId}",

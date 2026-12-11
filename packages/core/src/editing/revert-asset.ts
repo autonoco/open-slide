@@ -206,8 +206,14 @@ export function applyRevertAsset(source: string, assetPath: AssetImport): ApplyE
 
   let foreign = false;
   walkAll(ast, (n) => {
-    if (!t.isIdentifier(n) || n.name !== identifier) return;
-    if (!allowed.has(n)) foreign = true;
+    if (t.isIdentifier(n) && n.name === identifier && !allowed.has(n)) foreign = true;
+    if (t.isJSXOpeningElement(n)) {
+      let name = n.name;
+      while (t.isJSXMemberExpression(name)) name = name.object;
+      if (t.isJSXIdentifier(name) && name.name === identifier && /^[A-Z]/.test(identifier)) {
+        foreign = true;
+      }
+    }
   });
   if (foreign) {
     return {

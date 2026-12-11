@@ -7,6 +7,7 @@ import path from 'node:path';
 import { createServer, mergeConfig, type ViteDevServer } from 'vite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EditorActionRelay } from '../app/lib/editor-action-protocol.ts';
+import { pageLayoutOfSource } from '../editing/slide-ops.ts';
 import { createViteConfig } from './config.ts';
 import { editorSourceRevision } from './editor-actions.ts';
 import * as fileLocks from './file-lock.ts';
@@ -46,12 +47,54 @@ async function writeFixture(directory: string, id = slideId): Promise<string> {
   return file;
 }
 
-function jsonRequest(route: string, body: object, method = 'POST'): Promise<Response> {
+function jsonRequest(
+  route: string,
+  body: object,
+  method = 'POST',
+  layout?: string,
+): Promise<Response> {
   return fetch(new URL(route, origin), {
     method,
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      ...(layout ? { 'x-open-slide-page-layout': layout } : {}),
+    },
     body: JSON.stringify({ slideId, ...body }),
   });
+}
+
+async function startVite(editorActionSourceDir?: string, base?: string) {
+  const config = await createViteConfig({
+    userCwd: root,
+    config: { slidesDir: 'compiled', base },
+    mode: 'serve',
+    editorActionBroadcasts: true,
+    editorActionSourceDir,
+    editorActionRelay: relay,
+  });
+  vite = await createServer(
+    mergeConfig(config, {
+      logLevel: 'silent',
+      server: { middlewareMode: true, watch: null, ws: false },
+    }),
+  );
+  http = createHttpServer(vite.middlewares);
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  origin = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+}
+
+async function stopVite() {
+  if (http) {
+    const listening = http;
+    await new Promise<void>((resolve) => {
+      listening.close(() => resolve());
+      listening.closeAllConnections();
+    });
+  }
+  http = undefined;
+  await vite?.close();
+  vite = undefined;
 }
 
 describe('lazy editor source and revisions', () => {
@@ -62,38 +105,11 @@ describe('lazy editor source and revisions', () => {
       writeFixture('compiled'),
       writeFixture('authoring'),
     ]);
-    const config = await createViteConfig({
-      userCwd: root,
-      config: { slidesDir: 'compiled' },
-      mode: 'serve',
-      editorActionBroadcasts: true,
-      editorActionSourceDir: 'authoring',
-      editorActionRelay: relay,
-    });
-    vite = await createServer(
-      mergeConfig(config, {
-        logLevel: 'silent',
-        server: { middlewareMode: true, watch: null, ws: false },
-      }),
-    );
-    http = createHttpServer(vite.middlewares);
-    http.listen(0, '127.0.0.1');
-    await once(http, 'listening');
-    origin = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+    await startVite('authoring');
   });
 
   afterEach(async () => {
-    await new Promise<void>((resolve) => {
-      if (!http) {
-        resolve();
-        return;
-      }
-      http.close(() => resolve());
-      http.closeAllConnections();
-    });
-    http = undefined;
-    await vite?.close();
-    vite = undefined;
+    await stopVite();
     await rm(root, { recursive: true, force: true });
   });
 
@@ -208,7 +224,12 @@ describe('lazy editor source and revisions', () => {
   });
 
   it('keeps page and comment changes in authoring source across direct opens', async () => {
-    const page = await jsonRequest('/__slides/example/pages/0/duplicate', {});
+    const page = await jsonRequest(
+      '/__slides/example/pages/0/duplicate',
+      {},
+      'POST',
+      pageLayoutOfSource(initial),
+    );
     expect(page.status).toBe(200);
     await page.json();
     const withPage = await readFile(authoring, 'utf8');
@@ -301,7 +322,7 @@ describe('lazy editor source and revisions', () => {
     try {
       const interrupted = await jsonRequest('/__slides/example', {}, 'DELETE');
       expect(interrupted.ok).toBe(false);
-      await interrupted.json();
+      await expect(interrupted.json()).resolves.toMatchObject({ retirementPending: true });
       expect(await readFile(authoring, 'utf8')).toBe(initial);
       await expect(readFile(compiled, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
       expect(await readFile(path.join(retired, 'assets', 'keep.png'), 'utf8')).toBe('local asset');
@@ -317,7 +338,7 @@ describe('lazy editor source and revisions', () => {
     } finally {
       spy.mockRestore();
     }
-    expect((await jsonRequest('/__slides/example', {}, 'DELETE')).ok).toBe(true);
+    expect((await jsonRequest('/__slides/example?retirement=pending', {}, 'DELETE')).ok).toBe(true);
     await expect(readFile(path.join(retired, 'assets', 'keep.png'), 'utf8')).rejects.toMatchObject({
       code: 'ENOENT',
     });
@@ -516,15 +537,17 @@ describe('lazy editor source and revisions', () => {
     await expect(readFile(assetFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it.each(['a#b.png', 'photo.png?url'])(
+  it.each(['photo.png?url', 'photo.png#preview'])(
     'counts and safely reverts the asset import %s',
     async (specifier) => {
-      const filename = specifier.split('?', 1)[0];
+      const filename = specifier.split(/[?#]/, 1)[0];
       const assetPath = `@assets/${filename}`;
       const source = `import photo from '@assets/${specifier}';\nexport default [() => <img src={photo} />];`;
       const assetDir = path.join(root, 'assets');
       await mkdir(assetDir);
       await writeFile(path.join(assetDir, filename), 'image');
+      if (specifier.includes('#'))
+        await writeFile(path.join(assetDir, specifier), 'different file');
       await writeFile(authoring, source);
       await writeFile(compiled, source);
       const asset = new URL(`/__assets/@global/${encodeURIComponent(filename)}`, origin);
@@ -538,33 +561,28 @@ describe('lazy editor source and revisions', () => {
       expect(reverted.ok).toBe(true);
       expect(await readFile(compiled, 'utf8')).toContain('<ImagePlaceholder');
       expect((await fetch(asset, { method: 'DELETE' })).ok).toBe(true);
+      if (specifier.includes('#')) {
+        expect(await readFile(path.join(assetDir, specifier), 'utf8')).toBe('different file');
+      }
     },
   );
 
-  it('selects the literal asset name when a shorter filename also exists', async () => {
+  it.each(['<Icon />', '<Icon.Small />'])('requires manual removal for %s', async (jsx) => {
     const dir = path.join(root, 'assets');
     await mkdir(dir);
-    await writeFile(path.join(dir, 'a.png'), 'short');
-    await writeFile(path.join(dir, 'a.png#b.png'), 'literal');
-    const source = [
-      "import photo from '@assets/a.png#b.png';",
-      "import { ImagePlaceholder as P } from '@open-slide/core';",
-      'export default [() => <img src={photo} />];',
-    ].join('\n');
-    await writeFile(compiled, source);
+    await writeFile(path.join(dir, 'icon.svg'), '<svg/>');
+    const source = `import Icon from '@assets/icon.svg';\nexport default [() => ${jsx}];`;
     await writeFile(authoring, source);
-
-    const unchanged = await jsonRequest('/__edit/revert-asset', { assetPath: '@assets/a.png' });
-    await expect(unchanged.json()).resolves.toEqual({ ok: true, changed: false });
-    expect((await fetch(new URL('/__assets/@global/a.png', origin), { method: 'DELETE' })).ok).toBe(
-      true,
-    );
-    expect(await readFile(authoring, 'utf8')).toBe(source);
-    const reverted = await jsonRequest('/__edit/revert-asset', {
-      assetPath: '@assets/a.png#b.png',
+    await writeFile(compiled, source);
+    const asset = new URL('/__assets/@global/icon.svg', origin);
+    const usage = await fetch(new URL(`${asset}/usages`));
+    await expect(usage.json()).resolves.toEqual({
+      usages: [{ slideId, count: 0, manual: true }],
+      totalCount: 0,
     });
-    expect(reverted.ok).toBe(true);
-    expect(await readFile(authoring, 'utf8')).toContain('<P hint=');
+    const revert = await jsonRequest('/__edit/revert-asset', { assetPath: '@assets/icon.svg' });
+    expect(revert.status).toBe(422);
+    expect(await readFile(authoring, 'utf8')).toBe(source);
   });
 
   it('protects an asset imported through an equivalent module path', async () => {
@@ -720,24 +738,130 @@ describe('lazy editor source and revisions', () => {
       return rename(from, to);
     });
     try {
-      const response = await jsonRequest('/__slides/example/pages/0/duplicate', {});
+      const response = await jsonRequest(
+        '/__slides/example/pages/0/duplicate',
+        {},
+        'POST',
+        pageLayoutOfSource(initial),
+      );
       expect(response.ok).toBe(true);
       await expect(response.json()).resolves.toMatchObject({ ok: true, published: false });
       expect(await readFile(compiled, 'utf8')).toBe(initial);
       const savedLayout = await readFile(authoring, 'utf8');
       expect(savedLayout).not.toBe(initial);
-      const staleDelete = await jsonRequest('/__slides/example/pages/0', {}, 'DELETE');
+      const staleDelete = await jsonRequest(
+        '/__slides/example/pages/0',
+        {},
+        'DELETE',
+        pageLayoutOfSource(initial),
+      );
       expect(staleDelete.status).toBe(409);
       expect(await readFile(authoring, 'utf8')).toBe(savedLayout);
     } finally {
       spy.mockRestore();
     }
     const saved = await readFile(authoring, 'utf8');
-    const recovering = await jsonRequest('/__slides/example/pages/0', {}, 'DELETE');
+    const recovering = await jsonRequest(
+      '/__slides/example/pages/0',
+      {},
+      'DELETE',
+      pageLayoutOfSource(initial),
+    );
     expect(recovering.status).toBe(409);
     expect(await readFile(authoring, 'utf8')).toBe(saved);
     expect(await readFile(compiled, 'utf8')).toBe(saved);
-    expect((await jsonRequest('/__slides/example/pages/0', {}, 'DELETE')).ok).toBe(true);
+    expect(
+      (await jsonRequest('/__slides/example/pages/0', {}, 'DELETE', pageLayoutOfSource(saved))).ok,
+    ).toBe(true);
+  });
+
+  it('rejects stale page commands after identical component slots reorder', async () => {
+    const repeated =
+      "const Page = () => <p>Hello</p>;\nexport const notes = ['First', 'Second'];\nexport default [Page, Page];\n";
+    const original = pageLayoutOfSource(repeated);
+    await writeFile(authoring, repeated);
+    await writeFile(compiled, repeated);
+    const rename = fs.rename;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === compiled) throw new Error('compiled entry unavailable');
+      return rename(from, to);
+    });
+    try {
+      const reordered = await jsonRequest(
+        '/__slides/example/reorder',
+        { order: [1, 0] },
+        'PUT',
+        original,
+      );
+      await expect(reordered.json()).resolves.toMatchObject({ published: false });
+      const saved = await readFile(authoring, 'utf8');
+      expect(pageLayoutOfSource(saved)).not.toBe(original);
+      expect(saved).toMatch(/'Second'[^']+'First'/);
+      expect((await jsonRequest('/__slides/example/pages/0', {}, 'DELETE', original)).status).toBe(
+        409,
+      );
+      expect(await readFile(authoring, 'utf8')).toBe(saved);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('requires a page layout but keeps it valid across single-root notes saves', async () => {
+    await stopVite();
+    await startVite();
+    const layout = pageLayoutOfSource(initial);
+    const route = '/__slides/example/pages/0/add';
+    expect((await jsonRequest(route, {})).status).toBe(409);
+    expect((await jsonRequest('/__notes', { index: 0, text: 'New note' }, 'PUT')).ok).toBe(true);
+    expect(pageLayoutOfSource(await readFile(compiled, 'utf8'))).toBe(layout);
+    expect((await jsonRequest(route, {}, 'POST', layout)).ok).toBe(true);
+    expect(await readFile(compiled, 'utf8')).toContain('New note');
+  });
+
+  it('serves the saved title and design after retrying publication', async () => {
+    const rename = fs.rename;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === compiled) throw new Error('compiled entry unavailable');
+      return rename(from, to);
+    });
+    try {
+      const renamed = await jsonRequest('/__slides/example', { name: 'Saved title' }, 'PATCH');
+      await expect(renamed.json()).resolves.toMatchObject({
+        name: 'Saved title',
+        published: false,
+      });
+      const design = await jsonRequest('/__design?slideId=example', { patch: {} }, 'PUT');
+      await expect(design.json()).resolves.toMatchObject({ created: true, published: false });
+      expect(await readFile(compiled, 'utf8')).toBe(initial);
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await jsonRequest('/__slides/example/publish', {})).ok).toBe(true);
+    const published = await readFile(compiled, 'utf8');
+    expect(published).toContain('Saved title');
+    expect(published).toContain('const design: DesignSystem');
+    expect(published).toBe(await readFile(authoring, 'utf8'));
+  });
+
+  it('publishes qualifying direct opens only beneath the configured base path', async () => {
+    await stopVite();
+    await startVite('authoring', '/slides-preview/');
+    await writeFile(authoring, initial.replace('Hello', 'Saved under subpath'));
+    const options = { headers: { accept: 'text/html', 'sec-fetch-site': 'none' } };
+    const wrongBase = await fetch(new URL('/s/example', origin), options);
+    await wrongBase.text();
+    expect(await readFile(compiled, 'utf8')).toBe(initial);
+    const properBase = await fetch(new URL('/slides-preview/s/example/', origin), options);
+    await properBase.text();
+    expect(properBase.ok).toBe(true);
+    expect(await readFile(compiled, 'utf8')).toContain('Saved under subpath');
+  });
+
+  it('keeps unpublished authoring source outside the dev file server', async () => {
+    await writeFile(authoring, initial.replace('Hello', 'Unpublished private content'));
+    const response = await fetch(new URL(`/@fs${authoring}`, origin));
+    expect(response.status).toBe(403);
+    expect(await response.text()).not.toContain('Unpublished private content');
   });
 
   it('reports retired files separately and retries cleanup without deleting a live slide', async () => {

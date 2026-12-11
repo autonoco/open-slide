@@ -4,9 +4,10 @@ import type { Plugin, ViteDevServer } from 'vite';
 import { type DesignSystem, defaultDesign } from '../app/lib/design.ts';
 import { type AstNode, parseSource, tryParse } from '../editing/babel-walk.ts';
 import { jsString } from '../editing/edit-ops.ts';
-import { resolveSlideEntry } from '../editing/slide-ops.ts';
 import { validateMutationRequest } from '../http/request-guard.ts';
-import { json, readBody } from './routes/context.ts';
+import { withFileLock } from './file-lock.ts';
+import { json, readBody, readSlideSource } from './routes/context.ts';
+import { slideSource, withSlideLifecycleLock } from './slide-source.ts';
 
 // Reading tolerates a slide mid-edit; writing splices by AST offset, so a
 // best-guess tree recovered from a syntax error must not reach the file.
@@ -341,10 +342,15 @@ export function applyDesignWrite(source: string, next: DesignSystem): WriteResul
 export type DesignPluginOptions = {
   userCwd: string;
   slidesDir?: string;
+  editorActionSourceDir?: string;
 };
 
 export function designPlugin(opts: DesignPluginOptions): Plugin {
   const slidesRoot = path.resolve(opts.userCwd, opts.slidesDir ?? 'slides');
+  const authoringRoot = opts.editorActionSourceDir
+    ? path.resolve(opts.userCwd, opts.editorActionSourceDir)
+    : undefined;
+  const slides = slideSource(slidesRoot, authoringRoot);
 
   return {
     name: 'open-slide:design',
@@ -354,17 +360,13 @@ export function designPlugin(opts: DesignPluginOptions): Plugin {
         const url = new URL(req.url ?? '/', 'http://local');
         const method = req.method ?? 'GET';
         const slideId = url.searchParams.get('slideId') ?? '';
-        const file = resolveSlideEntry(slidesRoot, slideId);
+        const file = slides.entry(slideId);
         if (!file) return json(res, 400, { error: 'invalid slideId' });
 
         try {
           if (method === 'GET' && url.pathname === '/') {
-            let source: string;
-            try {
-              source = await fs.readFile(file, 'utf8');
-            } catch {
-              return json(res, 404, { error: 'slide not found' });
-            }
+            const source = await readSlideSource(file);
+            if (source === null) return json(res, 404, { error: 'slide not found' });
             const parsed = parseSlideDesign(source);
             if (parsed.ok) {
               return json(res, 200, { design: parsed.design, exists: true, warning: null });
@@ -375,49 +377,40 @@ export function designPlugin(opts: DesignPluginOptions): Plugin {
             return json(res, 200, { design: defaultDesign, exists: true, warning: parsed.error });
           }
 
-          if (method === 'PUT' && url.pathname === '/') {
-            const requestCheck = validateMutationRequest(req, { requireJsonBody: true });
+          const reset = method === 'POST' && url.pathname === '/reset';
+          if ((method === 'PUT' && url.pathname === '/') || reset) {
+            const requestCheck = validateMutationRequest(req, { requireJsonBody: !reset });
             if (!requestCheck.ok) {
               return json(res, requestCheck.status, { error: requestCheck.error });
             }
-            const body = (await readBody(req)) as { patch?: Partial<DesignSystem> };
-            const patch = body.patch;
-            if (!patch || typeof patch !== 'object') {
+            const body = reset
+              ? undefined
+              : ((await readBody(req)) as { patch?: Partial<DesignSystem> });
+            if (!reset && (!body?.patch || typeof body.patch !== 'object')) {
               return json(res, 400, { error: 'missing patch object' });
             }
-            let source: string;
-            try {
-              source = await fs.readFile(file, 'utf8');
-            } catch {
-              return json(res, 404, { error: 'slide not found' });
-            }
-            const parsed = parseSlideDesign(source);
-            const baseDesign = parsed.ok ? parsed.design : defaultDesign;
-            if (!parsed.ok && parsed.exists) {
-              return json(res, 422, { error: parsed.error });
-            }
-            const merged = mergeDesign(baseDesign, patch);
-            const written = applyDesignWrite(source, merged);
-            if (!written.ok) return json(res, written.status, { error: written.error });
-            if (written.source !== source) await fs.writeFile(file, written.source, 'utf8');
-            return json(res, 200, { ok: true, design: merged, created: written.created });
-          }
-
-          if (method === 'POST' && url.pathname === '/reset') {
-            const requestCheck = validateMutationRequest(req);
-            if (!requestCheck.ok) {
-              return json(res, requestCheck.status, { error: requestCheck.error });
-            }
-            let source: string;
-            try {
-              source = await fs.readFile(file, 'utf8');
-            } catch {
-              return json(res, 404, { error: 'slide not found' });
-            }
-            const written = applyDesignWrite(source, defaultDesign);
-            if (!written.ok) return json(res, written.status, { error: written.error });
-            if (written.source !== source) await fs.writeFile(file, written.source, 'utf8');
-            return json(res, 200, { ok: true, design: defaultDesign, created: written.created });
+            return await withSlideLifecycleLock(slidesRoot, () =>
+              withFileLock(file, async () => {
+                const source = await readSlideSource(file);
+                if (source === null) return json(res, 404, { error: 'slide not found' });
+                let design = defaultDesign;
+                if (body?.patch) {
+                  const parsed = parseSlideDesign(source);
+                  if (!parsed.ok && parsed.exists) return json(res, 422, { error: parsed.error });
+                  design = mergeDesign(parsed.ok ? parsed.design : defaultDesign, body.patch);
+                }
+                const written = applyDesignWrite(source, design);
+                if (!written.ok) return json(res, written.status, { error: written.error });
+                if (written.source !== source) await fs.writeFile(file, written.source, 'utf8');
+                const published = await slides.publishSaved(server, slideId, written.source);
+                return json(res, 200, {
+                  ok: true,
+                  design,
+                  ...(reset ? {} : { created: written.created }),
+                  ...(published ? {} : { published: false }),
+                });
+              }),
+            );
           }
 
           return next();
