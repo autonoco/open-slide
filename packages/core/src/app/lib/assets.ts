@@ -50,7 +50,7 @@ async function deleteAsset(slideId: string, name: string): Promise<Response> {
   return fetch(`/__assets/${slideId}/${encodeURIComponent(name)}`, { method: 'DELETE' });
 }
 
-export type AssetUsage = { slideId: string; count: number };
+export type AssetUsage = { slideId: string; count: number; manual?: true };
 
 export async function listAssetUsages(slideId: string, name: string): Promise<AssetUsage[]> {
   const res = await fetch(`/__assets/${slideId}/${encodeURIComponent(name)}/usages`);

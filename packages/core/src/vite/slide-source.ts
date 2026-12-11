@@ -8,17 +8,38 @@ import { readSlideSource } from './routes/context.ts';
 
 export function slideSource(compiledRoot: string, authoringRoot?: string) {
   const entry = (slideId: string) => resolveSlideEntry(authoringRoot ?? compiledRoot, slideId);
+  const retiredRoot = path.join(compiledRoot, '.open-slide-retired');
+
+  async function readPublished(slideId: string) {
+    const file = resolveSlideEntry(compiledRoot, slideId);
+    return file ? await readSlideSource(file) : null;
+  }
+
+  async function retirePublished(slideId: string): Promise<void> {
+    await fs.mkdir(retiredRoot, { recursive: true });
+    try {
+      await fs.rename(path.join(compiledRoot, slideId), path.join(retiredRoot, slideId));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+
+  function removeRetired(slideId: string) {
+    return fs.rm(path.join(retiredRoot, slideId), { recursive: true, force: true });
+  }
 
   async function publish(slideId: string, source: string) {
-    if (!authoringRoot) return;
+    if (!authoringRoot) return true;
     const compiled = resolveSlideEntry(compiledRoot, slideId);
-    if (!compiled) return;
+    if (!compiled) return false;
     const current = await readSlideSource(compiled);
-    if (current === null || current === source) return;
+    if (current === null) return false;
+    if (current === source) return true;
     const temp = `${compiled}.${randomUUID()}.tmp`;
     try {
       await fs.writeFile(temp, source, 'utf8');
       await fs.rename(temp, compiled);
+      return true;
     } finally {
       await fs.rm(temp, { force: true });
     }
@@ -26,18 +47,19 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
 
   async function publishSaved(server: ViteDevServer, slideId: string, source: string) {
     try {
-      await publish(slideId, source);
+      return await publish(slideId, source);
     } catch (error) {
       server.config.logger.error(
         `[open-slide] Saved slide ${slideId}, but could not refresh Vite's copy: ${String(error)}`,
       );
+      return false;
     }
   }
 
   function publication(logger: Logger): SlideDirectoryPublication | undefined {
     if (!authoringRoot) return undefined;
     return {
-      authoringRoot,
+      reservedRoots: [authoringRoot, retiredRoot],
       async install(slideId, populate) {
         const authoring = entry(slideId);
         if (!authoring) throw new Error('invalid slideId');
@@ -75,7 +97,15 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     };
   }
 
-  return { entry, publish, publishSaved, publication };
+  return {
+    entry,
+    readPublished,
+    retirePublished,
+    removeRetired,
+    publish,
+    publishSaved,
+    publication,
+  };
 }
 
 async function seed(logger: Logger, authoring: string, content: string) {

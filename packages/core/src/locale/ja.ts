@@ -136,6 +136,8 @@ export const ja: Locale = {
     assetsTab: 'アセット',
     renameSlide: 'スライドの名前を変更',
     loadingEyebrow: '読み込み中',
+    stalePublishedSlide:
+      '最後に公開されたスライドを表示しています。再読み込みして保存済みの版を開き直してください。',
     loadingAssetsEyebrow: 'アセットを読み込み中',
     emptyEyebrow: '空',
     nothingToShow: '表示する内容がありません。',
@@ -463,6 +465,8 @@ export const ja: Locale = {
     deleteAssetDescription:
       '{name} を削除しますか?スライド内でこのファイルを参照しているインポートは壊れます。',
     deleteAssetInUseDescription: '{name} は {slides} 枚のスライドで {count} 箇所使用されています。',
+    deleteAssetManualHint:
+      'このファイルを削除する前に、一覧のスライドからアセットのインポートを削除してください。',
     deleteAssetInUseHint: '削除すると、これらの使用箇所は画像プレースホルダーに戻ります。',
     deleteAndRevert: '削除して戻す',
     toastRevertFailed: '{slideId} の使用箇所を戻せませんでした',

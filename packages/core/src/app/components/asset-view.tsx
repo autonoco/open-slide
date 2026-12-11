@@ -613,7 +613,7 @@ export function AssetView({ slideId }: Props) {
           onCancel={() => setPendingDelete(null)}
           onConfirm={async () => {
             const { asset: target, usages } = confirmDelete;
-            if (!usages) return;
+            if (!usages || usages.some((usage) => usage.manual)) return;
             setPendingDelete(null);
             const assetPath =
               scope === 'global' ? `@assets/${target.name}` : `./assets/${target.name}`;
@@ -1274,6 +1274,7 @@ function DeleteDialog({
 }) {
   const t = useLocale();
   const inUse = (usages?.length ?? 0) > 0;
+  const manual = usages?.some((usage) => usage.manual);
   const totalUses = usages?.reduce((acc, u) => acc + u.count, 0) ?? 0;
   const slideCount = usages?.length ?? 0;
   const [descPrefix, descSuffix] = t.asset.deleteAssetDescription.split('{name}');
@@ -1283,7 +1284,9 @@ function DeleteDialog({
         <DialogHeader>
           <DialogTitle>{t.asset.deleteAssetTitle}</DialogTitle>
           <DialogDescription>
-            {inUse ? (
+            {manual ? (
+              t.asset.deleteAssetManualHint
+            ) : inUse ? (
               <>
                 {format(t.asset.deleteAssetInUseDescription, {
                   name: asset.name,
@@ -1306,7 +1309,7 @@ function DeleteDialog({
             {usages.map((u) => (
               <li key={u.slideId} className="flex items-center justify-between gap-3">
                 <span className="truncate">{u.slideId}</span>
-                <span className="text-muted-foreground">×{u.count}</span>
+                {u.count > 0 && <span className="text-muted-foreground">×{u.count}</span>}
               </li>
             ))}
           </ul>
@@ -1315,7 +1318,7 @@ function DeleteDialog({
           <Button variant="outline" onClick={onCancel}>
             {t.common.cancel}
           </Button>
-          <Button variant="destructive" onClick={onConfirm} disabled={usages === null}>
+          <Button variant="destructive" onClick={onConfirm} disabled={usages === null || manual}>
             {inUse ? t.asset.deleteAndRevert : t.common.delete}
           </Button>
         </DialogFooter>

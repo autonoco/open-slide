@@ -193,6 +193,12 @@ export function Slide() {
   const { renameSlide } = useFolders();
   const slideViewportRef = useRef<HTMLElement>(null);
   const t = useLocale();
+  const [navigation] = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[];
+  const openedStale =
+    navigation &&
+    new URL(navigation.name).pathname.replace(/\/$/, '') === `/s/${slideId}` &&
+    navigation.serverTiming?.some((metric) => metric.name === 'open-slide-stale');
+
   const isMobile = useIsMobile();
   const compactToolbar = useMediaQuery('(max-width: 1023.98px)');
   const narrowToolbar = useMediaQuery('(max-width: 639.98px)');
@@ -992,6 +998,12 @@ export function Slide() {
               )}
             </div>
           </header>
+
+          {openedStale && (
+            <p role="status" className="px-4 py-2 text-sm text-muted-foreground">
+              {t.slide.stalePublishedSlide}
+            </p>
+          )}
 
           {view === 'assets' ? (
             <div className="min-h-0 flex-1 overflow-hidden md:mx-2 md:mb-2 md:rounded-[10px] md:bg-background md:shadow-edge md:ring-1 md:ring-foreground/[0.06]">

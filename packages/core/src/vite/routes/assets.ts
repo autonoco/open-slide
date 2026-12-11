@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { ViteDevServer } from 'vite';
 import {
+  applyRevertAsset,
   findAssetUsages,
   findReferencedAssets,
   hasAssetImport,
@@ -69,8 +70,7 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           (await withFileLock(entry, async () => {
             const saved = await readSlideSource(entry);
             if (saved === null || hasAssetImport(saved, assetPath)) return false;
-            await slides.publish(slideId, saved);
-            return true;
+            return await slides.publish(slideId, saved);
           }));
         if (!published) {
           return { status: 409, body: { error: 'Asset is still imported by a served slide.' } };
@@ -108,12 +108,25 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (!isGlobal && !SLIDE_ID_RE.test(scope)) {
           return json(res, 400, { error: 'invalid slideId' });
         }
-        const usages: Array<{ slideId: string; count: number }> = [];
+        const usages: Array<{ slideId: string; count: number; manual?: true }> = [];
         let totalCount = 0;
+        const authoringIds = new Set<string>();
         for await (const { slideId, source } of sources(scope)) {
+          authoringIds.add(slideId);
           const count = findAssetUsages(source, assetPath);
-          if (count > 0) {
+          if (!hasAssetImport(source, assetPath)) continue;
+          if (applyRevertAsset(source, assetPath).ok) {
             usages.push({ slideId, count });
+          } else {
+            usages.push({ slideId, count, manual: true });
+          }
+          totalCount += count;
+        }
+        if (ctx.editorActionSourceRoot) {
+          for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
+            if (authoringIds.has(slideId) || !hasAssetImport(source, assetPath)) continue;
+            const count = findAssetUsages(source, assetPath);
+            usages.push({ slideId, count, manual: true });
             totalCount += count;
           }
         }

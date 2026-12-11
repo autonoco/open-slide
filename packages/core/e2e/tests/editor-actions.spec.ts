@@ -162,3 +162,21 @@ test('a peer text edit retries when undo restores the old content', async ({ pag
     await expect(anchor).toHaveAttribute('data-slide-edit-visible-revision', 'saved');
   }
 });
+
+test('warns when opening the last published slide after a refresh failure', async ({ page }) => {
+  const routePath = '**/s/edit-target';
+  await page.route(routePath, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      headers: { ...response.headers(), 'server-timing': 'open-slide-stale' },
+    });
+  });
+  await openSlide(page, 'edit-target');
+  await expect(editorCanvas(page).getByText('Editable headline', { exact: true })).toBeVisible();
+  const warning = page.getByText('Showing the last published slide.', { exact: false });
+  await expect(warning).toBeVisible();
+  await page.unroute(routePath);
+  await page.reload();
+  await expect(warning).toHaveCount(0);
+});

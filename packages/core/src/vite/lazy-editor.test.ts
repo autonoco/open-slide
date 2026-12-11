@@ -264,10 +264,10 @@ describe('lazy editor source and revisions', () => {
   });
 
   it('preserves the authoring directory when removal of the compiled copy fails', async () => {
-    const remove = fs.rm;
-    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
-      if (file === path.dirname(compiled)) throw new Error('compiled directory unavailable');
-      return remove(file, options);
+    const rename = fs.rename;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (from === path.dirname(compiled)) throw new Error('compiled directory unavailable');
+      return rename(from, to);
     });
     try {
       const failed = await jsonRequest('/__slides/example', {}, 'DELETE');
@@ -281,6 +281,32 @@ describe('lazy editor source and revisions', () => {
     expect(retried.ok).toBe(true);
     await expect(readFile(authoring, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(readFile(compiled, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps slide-local asset bytes recoverable until retirement can finish', async () => {
+    const assetDir = path.join(path.dirname(compiled), 'assets');
+    await mkdir(assetDir, { recursive: true });
+    await writeFile(path.join(assetDir, 'keep.png'), 'local asset');
+    const retired = path.join(root, 'compiled', '.open-slide-retired', slideId);
+    const remove = fs.rm;
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+      if (file === path.dirname(authoring)) throw new Error('authoring directory unavailable');
+      return remove(file, options);
+    });
+    try {
+      const interrupted = await jsonRequest('/__slides/example', {}, 'DELETE');
+      expect(interrupted.ok).toBe(false);
+      await interrupted.json();
+      expect(await readFile(authoring, 'utf8')).toBe(initial);
+      await expect(readFile(compiled, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readFile(path.join(retired, 'assets', 'keep.png'), 'utf8')).toBe('local asset');
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await jsonRequest('/__slides/example', {}, 'DELETE')).ok).toBe(true);
+    await expect(readFile(path.join(retired, 'assets', 'keep.png'), 'utf8')).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
   });
 
   it('allocates past authoring-only IDs left by interrupted deletion', async () => {
@@ -474,6 +500,136 @@ describe('lazy editor source and revisions', () => {
     expect((await deleteAsset()).status).toBe(200);
     expect(await readFile(compiled, 'utf8')).toBe(await readFile(authoring, 'utf8'));
     await expect(readFile(assetFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.each(['a#b.png', 'photo.png?url'])(
+    'counts and safely reverts the asset import %s',
+    async (specifier) => {
+      const filename = specifier.split('?', 1)[0];
+      const assetPath = `@assets/${filename}`;
+      const source = `import photo from '@assets/${specifier}';\nexport default [() => <img src={photo} />];`;
+      const assetDir = path.join(root, 'assets');
+      await mkdir(assetDir);
+      await writeFile(path.join(assetDir, filename), 'image');
+      await writeFile(authoring, source);
+      await writeFile(compiled, source);
+      const asset = new URL(`/__assets/@global/${encodeURIComponent(filename)}`, origin);
+      expect((await fetch(asset, { method: 'DELETE' })).status).toBe(409);
+      const usage = await fetch(new URL(`${asset}/usages`));
+      await expect(usage.json()).resolves.toEqual({
+        usages: [{ slideId, count: 1 }],
+        totalCount: 1,
+      });
+      const reverted = await jsonRequest('/__edit/revert-asset', { assetPath });
+      expect(reverted.ok).toBe(true);
+      expect(await readFile(compiled, 'utf8')).toContain('<ImagePlaceholder');
+      expect((await fetch(asset, { method: 'DELETE' })).ok).toBe(true);
+    },
+  );
+
+  it('marks asset imports requiring manual cleanup and refuses their deletion', async () => {
+    const source = "import '@assets/manual.png';\nexport default [() => <p>Hello</p>];";
+    await writeFile(authoring, source);
+    const asset = new URL('/__assets/@global/manual.png', origin);
+    const usage = await fetch(new URL(`${asset}/usages`));
+    await expect(usage.json()).resolves.toEqual({
+      usages: [{ slideId, count: 0, manual: true }],
+      totalCount: 0,
+    });
+    expect((await fetch(asset, { method: 'DELETE' })).status).toBe(409);
+  });
+
+  it('does not publish an unrelated save on a no-op revert and reports a missing served entry', async () => {
+    const newer = initial.replace('Hello', 'Saved but unpublished');
+    await writeFile(authoring, newer);
+    const request = { assetPath: '@assets/absent.png' };
+    const unchanged = await jsonRequest('/__edit/revert-asset', request);
+    await expect(unchanged.json()).resolves.toEqual({ ok: true, changed: false });
+    expect(await readFile(compiled, 'utf8')).toBe(initial);
+    await rm(compiled);
+    const missing = await jsonRequest('/__edit/revert-asset', request);
+    expect(missing.status).toBe(409);
+    expect(await readFile(authoring, 'utf8')).toBe(newer);
+  });
+
+  it('reads the last published editor page and signals staleness when publication fails', async () => {
+    await writeFile(authoring, initial.replace('Hello', 'Saved but unpublished'));
+    const rename = fs.rename;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === compiled) throw new Error('compiled entry unavailable');
+      return rename(from, to);
+    });
+    const openEditor = () =>
+      fetch(new URL('/s/example', origin), {
+        headers: { accept: 'text/html', 'sec-fetch-site': 'none' },
+      });
+    try {
+      const stale = await openEditor();
+      expect(stale.ok).toBe(true);
+      expect(stale.headers.get('server-timing')).toContain('open-slide-stale');
+      await stale.text();
+      expect(await readFile(compiled, 'utf8')).toBe(initial);
+    } finally {
+      spy.mockRestore();
+    }
+    const fresh = await openEditor();
+    expect(fresh.ok).toBe(true);
+    expect(fresh.headers.get('server-timing') ?? '').not.toContain('open-slide-stale');
+    await fresh.text();
+    expect(await readFile(compiled, 'utf8')).toContain('Saved but unpublished');
+  });
+
+  it('serializes asset unlink with editor saves and rejects a newly missing import', async () => {
+    const assetPath = '@assets/race.png';
+    const assetDir = path.join(root, 'assets');
+    const file = path.join(assetDir, 'race.png');
+    await mkdir(assetDir);
+    await writeFile(file, 'image');
+    const asset = new URL('/__assets/@global/race.png', origin);
+    let reachedUnlink!: () => void;
+    let releaseUnlink!: () => void;
+    const started = new Promise<void>((resolve) => {
+      reachedUnlink = resolve;
+    });
+    const release = new Promise<void>((resolve) => {
+      releaseUnlink = resolve;
+    });
+    const unlink = fs.unlink;
+    const spy = vi.spyOn(fs, 'unlink').mockImplementation(async (target) => {
+      if (target === file) {
+        reachedUnlink();
+        await release;
+      }
+      return unlink(target);
+    });
+    const deleteAsset = () => fetch(asset, { method: 'DELETE' });
+    const edit = () =>
+      jsonRequest('/__edit', {
+        line: 3,
+        column: 4,
+        baseRevision: editorSourceRevision(initial),
+        ops: [{ kind: 'set-attr-asset', attr: 'src', assetPath }],
+      });
+    try {
+      const removal = deleteAsset();
+      await started;
+      const adding = edit();
+      releaseUnlink();
+      expect((await removal).ok).toBe(true);
+      const refused = await adding;
+      expect(refused.status).toBe(409);
+      await expect(refused.json()).resolves.toMatchObject({
+        error: expect.stringContaining(assetPath),
+      });
+      expect(await readFile(authoring, 'utf8')).toBe(initial);
+    } finally {
+      releaseUnlink();
+      spy.mockRestore();
+    }
+    await writeFile(file, 'image');
+    expect((await edit()).ok).toBe(true);
+    expect((await deleteAsset()).status).toBe(409);
+    expect(await readFile(file, 'utf8')).toBe('image');
   });
 
   it('retires deleted authoring content before another slide uses the same ID', async () => {

@@ -136,6 +136,7 @@ export const en: Locale = {
     assetsTab: 'Assets',
     renameSlide: 'Rename slide',
     loadingEyebrow: 'Loading',
+    stalePublishedSlide: 'Showing the last published slide. Reload to retry the saved version.',
     loadingAssetsEyebrow: 'Loading assets',
     emptyEyebrow: 'Empty',
     nothingToShow: 'Nothing to show.',
@@ -459,6 +460,8 @@ export const en: Locale = {
     deleteAssetTitle: 'Delete asset',
     deleteAssetDescription: 'Delete {name}? Imports referencing this file in the slide will break.',
     deleteAssetInUseDescription: '{name} is used in {count} place(s) across {slides} slide(s).',
+    deleteAssetManualHint:
+      'Remove the asset imports from the listed slides before deleting this file.',
     deleteAssetInUseHint: 'Deleting will revert these usages back to image placeholders.',
     deleteAndRevert: 'Delete & revert',
     toastRevertFailed: "Couldn't revert usage in {slideId}",

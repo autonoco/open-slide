@@ -40,7 +40,7 @@ type SourceEdit = { ok: true; source: string } | { ok: false; status: number; er
 function editSlideSource(
   entry: string,
   edit: (source: string) => SourceEdit,
-  publish: (source: string) => Promise<void>,
+  publish: (source: string) => Promise<boolean>,
 ): Promise<SourceEdit> {
   return withFileLock(entry, async () => {
     let source: string;
@@ -311,16 +311,17 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (!entry) return json(res, 400, { error: 'invalid slideId' });
         const removed = await lifecycle(() =>
           withFileLock(entry, async () => {
-            // Retire the served copy first so a failure leaves the source recoverable.
-            if (!(await rmSlideDir(ctx.slidesRoot, slideId))) return false;
-            if (
-              ctx.editorActionSourceRoot &&
-              !(await rmSlideDir(ctx.editorActionSourceRoot, slideId))
-            )
+            if (publication && ctx.editorActionSourceRoot) {
+              // Keep local assets recoverable until deletion of the authoring copy succeeds.
+              await source.retirePublished(slideId);
+              if (!(await rmSlideDir(ctx.editorActionSourceRoot, slideId))) return false;
+            } else if (!(await rmSlideDir(ctx.slidesRoot, slideId))) {
               return false;
+            }
             const manifest = await readManifest(ctx.manifestPath);
             delete manifest.assignments[slideId];
             await writeManifest(ctx.manifestPath, manifest);
+            if (publication) await source.removeRetired(slideId);
             return true;
           }),
         );

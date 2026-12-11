@@ -98,19 +98,39 @@ function planEnsureImagePlaceholderImport(ast: t.File): Splice | null {
   };
 }
 
+export function matchesAssetImport(specifier: string, assetPath: string): boolean {
+  return (
+    specifier === assetPath ||
+    specifier.startsWith(`${assetPath}?`) ||
+    specifier.startsWith(`${assetPath}#`)
+  );
+}
+
+export function managedAssetImports(source: string): string[] {
+  const ast = parseSource(source);
+  if (!ast) return [];
+  return findImports(ast)
+    .filter((item) => item.node.importKind !== 'type')
+    .map((item) => item.source)
+    .filter((specifier) => specifier.startsWith('@assets/') || specifier.startsWith('./assets/'));
+}
+
 export function hasAssetImport(source: string, assetPath: string): boolean {
   const ast = parseSource(source);
   if (!ast) return source.includes(assetPath);
-  return findImports(ast).some((item) => item.source.split(/[?#]/, 1)[0] === assetPath);
+  return findImports(ast).some((item) => matchesAssetImport(item.source, assetPath));
 }
 
 export function findAssetUsages(source: string, assetPath: string): number {
   const ast = parseSource(source);
   if (!ast) return 0;
-  const imports = findImports(ast);
-  const target = imports.find((imp) => imp.source === assetPath && imp.defaultIdent);
-  if (!target?.defaultIdent) return 0;
-  return collectImgSrcUses(ast, target.defaultIdent).length;
+  let count = 0;
+  for (const item of findImports(ast)) {
+    if (item.defaultIdent && matchesAssetImport(item.source, assetPath)) {
+      count += collectImgSrcUses(ast, item.defaultIdent).length;
+    }
+  }
+  return count;
 }
 
 export function findReferencedAssets(source: string, assetPaths: readonly string[]): Set<string> {
@@ -123,8 +143,11 @@ export function findReferencedAssets(source: string, assetPaths: readonly string
   const importLocals = new Set<t.Identifier>();
   for (const imp of findImports(ast)) {
     if (!imp.defaultIdent) continue;
-    if (!wanted.has(imp.source)) continue;
-    identToPath.set(imp.defaultIdent, imp.source);
+    const matched = wanted.has(imp.source)
+      ? imp.source
+      : assetPaths.find((assetPath) => matchesAssetImport(imp.source, assetPath));
+    if (!matched) continue;
+    identToPath.set(imp.defaultIdent, matched);
     for (const spec of imp.node.specifiers) {
       if (t.isImportDefaultSpecifier(spec) && spec.local.name === imp.defaultIdent) {
         importLocals.add(spec.local);
@@ -146,9 +169,12 @@ export function applyRevertAsset(source: string, assetPath: string): ApplyEditRe
   const ast = parseSource(source);
   if (!ast) return { ok: false, status: 422, error: 'could not parse source' };
 
-  const imports = findImports(ast);
-  const target = imports.find((imp) => imp.source === assetPath && imp.defaultIdent);
-  if (!target?.defaultIdent) return { ok: true, source };
+  const matches = findImports(ast).filter((item) => matchesAssetImport(item.source, assetPath));
+  if (!matches.length) return { ok: true, source };
+  const [target] = matches;
+  if (matches.length !== 1 || !target.defaultIdent || target.node.specifiers.length !== 1) {
+    return { ok: false, status: 422, error: 'Remove this asset import from the slide source.' };
+  }
   const identifier = target.defaultIdent;
 
   const importLocal = (() => {

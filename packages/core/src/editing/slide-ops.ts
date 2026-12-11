@@ -22,7 +22,7 @@ async function slideIdTaken(root: string, slideId: string): Promise<boolean> {
 }
 
 export type SlideDirectoryPublication = {
-  authoringRoot: string;
+  reservedRoots: readonly string[];
   install: (slideId: string, populate: (directory: string) => Promise<void>) => Promise<void>;
 };
 
@@ -31,10 +31,11 @@ async function isReservedSlideId(
   slideId: string,
   publication?: SlideDirectoryPublication,
 ): Promise<boolean> {
-  return (
-    (await slideIdTaken(root, slideId)) ||
-    (publication !== undefined && (await slideIdTaken(publication.authoringRoot, slideId)))
-  );
+  if (await slideIdTaken(root, slideId)) return true;
+  for (const reserved of publication?.reservedRoots ?? []) {
+    if (await slideIdTaken(reserved, slideId)) return true;
+  }
+  return false;
 }
 
 const slidesRootQueues = new Map<string, Promise<unknown>>();
