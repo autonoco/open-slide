@@ -1,4 +1,5 @@
 import {
+  EDITOR_ACTION_ACCESS_PATH,
   EDITOR_ACTION_ACK_EVENT,
   EDITOR_ACTION_APPLIED_EVENT,
   EDITOR_ACTION_CLIENT_ATTR,
@@ -60,7 +61,8 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
   const relayPath = import.meta.env.VITE_OPEN_SLIDE_EDITOR_ACTION_SOCKET;
   const relayUrl = relayPath ? new URL(relayPath, window.location.origin) : null;
   if (relayUrl) relayUrl.protocol = relayUrl.protocol === 'https:' ? 'wss:' : 'ws:';
-  const socket = relayUrl ? new WebSocket(relayUrl) : undefined;
+  let socket: WebSocket | undefined;
+  const access = new AbortController();
   const history = new Map<string, EditorActions[]>();
   const receipts = new WeakSet<EditorActions>();
   const applied = new WeakMap<HTMLElement, { compiled: string; visible: string }>();
@@ -126,7 +128,7 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
   }
 
   function onActions(update: EditorActions) {
-    if (!socket && update.editorClientId && update.editorClientId === nativeClientId) {
+    if (!relayUrl && update.editorClientId && update.editorClientId === nativeClientId) {
       if (update.actions.length === 0) {
         receipts.add(update);
         remember(update, false);
@@ -158,16 +160,30 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
     }
     reconcile(targets);
   });
-  if (socket) {
-    socket.addEventListener('message', ({ data }) => {
+  function connectRelay(url: URL) {
+    const connection = new WebSocket(url);
+    socket = connection;
+    connection.addEventListener('message', ({ data }) => {
       const message = JSON.parse(data) as { clientId: string } | { update: EditorActions };
       if ('clientId' in message)
         document.documentElement.setAttribute(EDITOR_ACTION_CLIENT_ATTR, message.clientId);
       else onActions(message.update);
     });
-    socket.addEventListener('close', () =>
+    connection.addEventListener('close', () =>
       document.documentElement.removeAttribute(EDITOR_ACTION_CLIENT_ATTR),
     );
+  }
+
+  if (relayUrl) {
+    if (import.meta.env.VITE_OPEN_SLIDE_EDITOR_ACTION_EDITOR_ONLY) {
+      void fetch(EDITOR_ACTION_ACCESS_PATH, { cache: 'no-store', signal: access.signal })
+        .then((response) => {
+          if (response.ok && !access.signal.aborted) connectRelay(relayUrl);
+        })
+        .catch(() => {});
+    } else {
+      connectRelay(relayUrl);
+    }
   } else {
     nativeClientId ??= Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
       byte.toString(16).padStart(2, '0'),
@@ -178,6 +194,7 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
   window.addEventListener(EDITOR_ACTION_ACK_EVENT, onAcknowledgement);
   hot.dispose(() => {
     hot.off(EDITOR_ACTION_EVENT, onActions);
+    access.abort();
     socket?.close();
     window.removeEventListener(EDITOR_ACTION_ACK_EVENT, onAcknowledgement);
     observer.disconnect();

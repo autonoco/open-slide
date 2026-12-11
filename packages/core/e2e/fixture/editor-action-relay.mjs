@@ -33,15 +33,14 @@ export class EditorActionRoom extends DurableObject {
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
+    const authorized =
+      env.RELAY_TOKEN && request.headers.get('Authorization') === `Bearer ${env.RELAY_TOKEN}`;
     const room = env.EDITOR_ACTION_ROOMS.getByName('local-slide-preview');
     if (pathname === '/__editor-actions-socket' && request.headers.get('Upgrade') === 'websocket') {
+      if (!authorized) return new Response(null, { status: 403 });
       return room.fetch(request);
     }
-    if (
-      pathname === '/broadcast' &&
-      request.method === 'POST' &&
-      request.headers.get('Authorization') === `Bearer ${env.RELAY_TOKEN}`
-    ) {
+    if (pathname === '/broadcast' && request.method === 'POST' && authorized) {
       return Response.json(await room.broadcast(await request.json()));
     }
     return new Response(null, { status: 404 });

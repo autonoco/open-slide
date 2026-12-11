@@ -1,4 +1,5 @@
 import type { Connect, Plugin } from 'vite';
+import { EDITOR_ACTION_ACCESS_PATH } from '../app/lib/editor-action-protocol.ts';
 import type { EditorRequestAuthorizer } from '../http/request-guard.ts';
 import { json } from './routes/context.ts';
 
@@ -33,6 +34,16 @@ export function editorAuthorizationPlugin(authorize?: EditorRequestAuthorizer): 
           return requireEditor(req, res, next);
         });
       }
+      server.middlewares.use(EDITOR_ACTION_ACCESS_PATH, (req, res, next) => {
+        const url = new URL(req.url ?? '/', 'http://local');
+        if (req.method !== 'GET' || url.pathname !== '/') return next();
+        res.setHeader('Cache-Control', 'private, no-store');
+        return requireEditor(req, res, (error) => {
+          if (error) return next(error);
+          res.statusCode = 204;
+          res.end();
+        });
+      });
     },
   };
 }

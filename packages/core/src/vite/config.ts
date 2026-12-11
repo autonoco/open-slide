@@ -72,6 +72,10 @@ export type CreateViteConfigOptions = {
   bundledDev?: boolean;
   editorActionBroadcasts?: boolean;
   editorActionSourceDir?: string;
+  /**
+   * The host must authorize editor sessions on socket upgrade and scope the relay
+   * to the same deck and workspace. This callback can deliver unpublished edits.
+   */
   editorActionRelay?: EditorActionRelay;
   /**
    * Verify the host session's editor privileges before accessing saved source.
@@ -119,6 +123,9 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
     define: {
       'import.meta.env.VITE_OPEN_SLIDE_EDITOR_ACTION_SOCKET': JSON.stringify(
         editorActionRelay ? EDITOR_ACTION_SOCKET_PATH : '',
+      ),
+      'import.meta.env.VITE_OPEN_SLIDE_EDITOR_ACTION_EDITOR_ONLY': JSON.stringify(
+        Boolean(editorActionRelay && editorActionSourceDir),
       ),
     },
     plugins: [

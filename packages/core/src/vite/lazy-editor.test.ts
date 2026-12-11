@@ -8,6 +8,7 @@ import path from 'node:path';
 import { createServer, mergeConfig, type ViteDevServer } from 'vite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EditorActionRelay } from '../app/lib/editor-action-protocol.ts';
+import { EDITOR_ACTION_ACCESS_PATH } from '../app/lib/editor-action-protocol.ts';
 import { pageLayoutOfSource } from '../editing/slide-ops.ts';
 import { foldersManifestPath, readManifest, writeManifest } from '../files/folders.ts';
 import type { EditorRequestAuthorizer } from '../http/request-guard.ts';
@@ -238,6 +239,17 @@ describe('lazy editor source and revisions', () => {
     expect(opened.ok).toBe(true);
     await opened.text();
     expect(await readFile(compiled, 'utf8')).toContain('Pending source');
+  });
+
+  it('requires the host editor session before opening a hosted relay socket', async () => {
+    const url = new URL(EDITOR_ACTION_ACCESS_PATH, origin);
+    authorizeEditor.mockResolvedValueOnce(false);
+    const viewer = await fetch(url);
+    expect(viewer.status).toBe(403);
+    expect(viewer.headers.get('cache-control')).toBe('private, no-store');
+    const editor = await fetch(url);
+    expect(editor.status).toBe(204);
+    expect(editor.headers.get('cache-control')).toBe('private, no-store');
   });
 
   it('serves published notes layout and refuses editor mutations without host authorization', async () => {
@@ -890,6 +902,58 @@ describe('lazy editor source and revisions', () => {
       concurrentSave.mockRestore();
     }
   });
+
+  it.each(['usage scan', 'source revert'])(
+    'keeps a replacement asset installed during the %s',
+    async (phase) => {
+      const directory = path.join(root, 'assets');
+      await mkdir(directory);
+      const file = path.join(directory, 'photo.png');
+      const replacement = path.join(directory, 'replacement.png');
+      await writeFile(file, 'original');
+      await writeFile(replacement, 'replacement');
+      const imported =
+        "import photo from '@assets/photo.png';\nexport default [() => <img src={photo} />];";
+      await writeFile(compiled, imported);
+      await writeFile(authoring, imported);
+      const route = '/__assets/@global/photo.png/removal';
+      const confirmation = await fetch(new URL(route, origin));
+      const plan = await confirmation.json();
+      const read = fs.readFile;
+      const rename = fs.rename;
+      let replaced = false;
+      const reads = vi.spyOn(fs, 'readFile').mockImplementation(async (filename, options) => {
+        const content = await read(filename, options);
+        if (phase === 'usage scan' && filename === authoring && !replaced) {
+          replaced = true;
+          await rename(replacement, file);
+        }
+        return content;
+      });
+      const writes = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        await rename(from, to);
+        if (phase === 'source revert' && to === authoring && !replaced) {
+          replaced = true;
+          await rename(replacement, file);
+        }
+      });
+      try {
+        const conflict = await jsonRequest(route, { revision: plan.revision });
+        expect(conflict.status).toBe(409);
+        await expect(conflict.json()).resolves.toMatchObject({
+          changedSlides: phase === 'usage scan' ? [] : [slideId],
+        });
+        expect(await readFile(file, 'utf8')).toBe('replacement');
+        if (phase === 'usage scan') {
+          expect(await readFile(authoring, 'utf8')).toBe(imported);
+          expect(await readFile(compiled, 'utf8')).toBe(imported);
+        }
+      } finally {
+        reads.mockRestore();
+        writes.mockRestore();
+      }
+    },
+  );
 
   it('reports draft asset-revert constraints only to an authorized editor', async () => {
     const dir = path.join(root, 'assets');
@@ -2276,6 +2340,54 @@ describe('lazy editor source and revisions', () => {
     } finally {
       releaseRelay();
       await Promise.allSettled([savingEdit, savingNotes]);
+    }
+  });
+
+  it('does not broadcast a queued note once retirement has finished', async () => {
+    let startDelivery!: () => void;
+    let releaseRelay!: () => void;
+    const delivering = new Promise<void>((resolve) => {
+      startDelivery = resolve;
+    });
+    const hold = new Promise<void>((resolve) => {
+      releaseRelay = resolve;
+    });
+    relay.mockImplementationOnce(async () => {
+      startDelivery();
+      await hold;
+    });
+    const first = jsonRequest('/__notes', { index: 0, text: 'First note', editorClientId }, 'PUT');
+    let retiring: Promise<Response> | undefined;
+    let later: Promise<Response> | undefined;
+    const observed = vi.fn();
+    const withFileLock = fileLocks.withFileLock;
+    let watchRetirement = false;
+    const locks = vi.spyOn(fileLocks, 'withFileLock').mockImplementation((file, task) => {
+      if (watchRetirement && file.endsWith(`\0editor-actions:${slideId}`)) observed();
+      return withFileLock(file, task);
+    });
+    try {
+      expect(
+        await Promise.race([delivering.then(() => 'relay'), first.then((r) => r.status)]),
+      ).toBe('relay');
+      watchRetirement = true;
+      retiring = jsonRequest('/__slides/example', {}, 'DELETE');
+      await vi.waitFor(() => expect(observed).toHaveBeenCalledOnce());
+      watchRetirement = false;
+      later = jsonRequest('/__notes', { index: 0, text: 'Queued note', editorClientId }, 'PUT');
+      await vi.waitFor(async () =>
+        expect(await readFile(authoring, 'utf8')).toContain('Queued note'),
+      );
+      releaseRelay();
+      const [delivered, retired, skipped] = await Promise.all([first, retiring, later]);
+      expect([delivered.status, retired.status, skipped.status]).toEqual([200, 200, 200]);
+      await expect(skipped.json()).resolves.toEqual({ ok: true, changed: true });
+      expect(relay).toHaveBeenCalledOnce();
+      await expect(readFile(compiled, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      releaseRelay();
+      await Promise.allSettled([first, retiring, later]);
+      locks.mockRestore();
     }
   });
 

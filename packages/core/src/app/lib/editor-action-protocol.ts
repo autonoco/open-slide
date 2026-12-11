@@ -3,6 +3,7 @@ export const EDITOR_ACTION_APPLIED_EVENT = 'open-slide:editor-actions-applied';
 export const EDITOR_ACTION_ACK_EVENT = 'open-slide:editor-actions-acknowledged';
 export const EDITOR_ACTION_CLIENT_ATTR = 'data-open-slide-editor-client';
 export const EDITOR_ACTION_SOCKET_PATH = '/__editor-actions-socket';
+export const EDITOR_ACTION_ACCESS_PATH = '/__editor-actions-access';
 export const EDITOR_ACTION_TARGET_ATTR = 'data-slide-edit-id';
 export const EDITOR_ACTION_SLIDE_ATTR = 'data-slide-edit-slide';
 export const EDITOR_ACTION_REVISION_ATTR = 'data-slide-edit-revision';

@@ -179,10 +179,12 @@ export function AssetView({ slideId }: Props) {
     plan: AssetRemovalPlan | null;
   } | null>(null);
   const removalInteraction = useRef({ scope: effectiveSlideId, version: 0 });
+  const [removalRequests, setRemovalRequests] = useState(0);
   useEffect(() => {
     const interaction = removalInteraction.current;
     if (interaction.scope !== effectiveSlideId) {
       removalInteraction.current = { scope: effectiveSlideId, version: interaction.version + 1 };
+      setPendingDelete(null);
     }
   }, [effectiveSlideId]);
   const confirmDelete = pendingDelete?.scope === effectiveSlideId ? pendingDelete : null;
@@ -315,6 +317,7 @@ export function AssetView({ slideId }: Props) {
     const { asset, plan } = confirmDelete;
     const interaction = ++removalInteraction.current.version;
     setPendingDelete(null);
+    setRemovalRequests((count) => count + 1);
     try {
       const result = await remove(asset.name, plan.revision);
       const updatedPlan = result.plan;
@@ -346,6 +349,8 @@ export function AssetView({ slideId }: Props) {
       );
     } catch (error) {
       toast.error(String(error));
+    } finally {
+      setRemovalRequests((count) => count - 1);
     }
   }
 
@@ -359,6 +364,7 @@ export function AssetView({ slideId }: Props) {
 
   return (
     <section
+      aria-busy={removalRequests > 0}
       aria-label={t.asset.sectionAria}
       className={cn('relative flex h-full flex-col bg-background')}
       onDragEnter={(e) => {

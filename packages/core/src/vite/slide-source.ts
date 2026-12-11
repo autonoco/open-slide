@@ -209,6 +209,10 @@ export function slideSource(
     return { published: false, publicationOrder, publicationRevision: revision(slideId, source) };
   }
 
+  function withRelayOrder<T>(slideId: string, action: () => Promise<T>): Promise<T> {
+    return withFileLock(`${compiledRoot}\0editor-actions:${slideId}`, action);
+  }
+
   function relaySavedActions(
     server: ViteDevServer,
     message: EditorActions,
@@ -216,8 +220,14 @@ export function slideSource(
   ): Promise<EditorSaveDelivery> {
     const { slideId } = message;
     const instance = editorSlideInstance(compiledRoot, slideId);
-    const deliveryKey = `${compiledRoot}\0editor-actions:${slideId}`;
-    return withFileLock(deliveryKey, async () => {
+    return withRelayOrder(slideId, async () => {
+      if (
+        !instance ||
+        instance !== editorSlideInstance(compiledRoot, slideId) ||
+        (await hasRetired(slideId))
+      ) {
+        return {};
+      }
       const receipt = await broadcastEditorActions(server, message, {
         relay,
         alreadyPublished: !authoringRoot,
@@ -378,6 +388,7 @@ export function slideSource(
     publishSaved,
     publishForResponse,
     relaySavedActions,
+    withRelayOrder,
     staleChangeMessage,
     recoverInstallations,
     publication,

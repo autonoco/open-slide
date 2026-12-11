@@ -97,6 +97,7 @@ test.describe('asset manager', () => {
     await page.goto('/assets');
     const actions = page.getByRole('button', { name: `Actions for ${ASSET}` });
     const dialog = page.getByRole('dialog', { name: 'Delete asset' });
+    const assetPanel = page.locator('section[aria-busy]');
     await actions.click();
     await page.getByRole('menuitem', { name: 'Delete' }).click();
     const pending = page.waitForRequest(
@@ -105,17 +106,12 @@ test.describe('asset manager', () => {
     try {
       await dialog.getByRole('button', { name: 'Delete', exact: true }).click();
       await pending;
+      await expect(assetPanel).toHaveAttribute('aria-busy', 'true');
       await actions.click();
       await page.getByRole('menuitem', { name: 'Delete' }).click();
       await dialog.getByRole('button', { name: 'Cancel' }).click();
-      const conflict = page.waitForResponse(
-        (res) => res.status() === 409 && res.url().endsWith('/removal'),
-      );
       release();
-      await (await conflict).finished();
-      await page.evaluate(
-        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-      );
+      await expect(assetPanel).toHaveAttribute('aria-busy', 'false');
       await expect(dialog).toHaveCount(0);
     } finally {
       release();

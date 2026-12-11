@@ -44,6 +44,8 @@ type AssetUse = {
   saved?: SourceUpdate;
 };
 
+type PublicAsset = { entry: string; target: string };
+
 const ASSET_REMOVAL_BODY_LIMIT = 1024;
 
 export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): void {
@@ -55,13 +57,41 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
   );
   const { resolvePublicEditorPath } = ctx;
 
-  async function publicAsset(file: string) {
+  async function publicAsset(file: string): Promise<PublicAsset | null> {
     if (!resolvePublicEditorPath) return { entry: file, target: file };
     const directory = await resolvePublicEditorPath(path.dirname(file));
     if (!directory) return null;
     const entry = path.join(directory, path.basename(file));
     const target = await resolvePublicEditorPath(entry);
     return target ? { entry, target } : null;
+  }
+
+  async function assetIdentity(asset: PublicAsset): Promise<string | null> {
+    try {
+      const [entry, target] = await Promise.all([
+        fs.lstat(asset.entry, { bigint: true }),
+        fs.stat(asset.target, { bigint: true }),
+      ]);
+      if (!target.isFile()) return null;
+      return [
+        asset.entry,
+        asset.target,
+        entry.dev,
+        entry.ino,
+        target.dev,
+        target.ino,
+        target.ctimeNs,
+        target.size,
+      ].join('\0');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+
+  async function isConfirmedAsset(file: string, identity: string): Promise<boolean> {
+    const current = await publicAsset(file);
+    return current !== null && (await assetIdentity(current)) === identity;
   }
 
   async function* sources(scope: string, root = sourceRoot) {
@@ -114,9 +144,13 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
     file: string,
     entry: string,
     checkImports = Boolean(ctx.editorActionSourceRoot),
+    confirmedIdentity?: string,
   ) {
     if (checkImports && (await isAssetImported(scope, filename, file))) {
       return { status: 409, body: { error: 'The asset is still imported by a slide.' } };
+    }
+    if (confirmedIdentity && !(await isConfirmedAsset(file, confirmedIdentity))) {
+      return { status: 409, body: { error: 'The asset file has changed.' } };
     }
     try {
       await fs.unlink(entry);
@@ -168,14 +202,10 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
     scope: string,
     filename: string,
     file: string,
-    asset: { entry: string; target: string },
+    asset: PublicAsset,
   ) {
-    const stats = await fs
-      .stat(asset.target, { bigint: true })
-      .catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== 'ENOENT') throw error;
-      });
-    if (!stats?.isFile()) return null;
+    const fileIdentity = await assetIdentity(asset);
+    if (!fileIdentity) return null;
     const uses = await collectUsages(scope, filename, file, Boolean(ctx.editorActionSourceRoot));
     const usages = uses.map((use) => use.usage);
     const versions = uses
@@ -185,15 +215,12 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         slides.revision(usage.slideId, saved?.before ?? ''),
       ])
       .sort(([first], [second]) => first.localeCompare(second));
-    const fileIdentity = [stats.dev, stats.ino, stats.ctimeNs, stats.size].join(':');
     const plan: AssetRemovalPlan = {
-      revision: editorSourceRevision(
-        JSON.stringify([asset.entry, asset.target, fileIdentity, versions]),
-      ),
+      revision: editorSourceRevision(JSON.stringify([fileIdentity, versions])),
       usages,
       totalCount: usages.reduce((total, usage) => total + usage.count, 0),
     };
-    return { plan, uses };
+    return { plan, uses, fileIdentity };
   }
 
   async function applyRemoval(
@@ -202,8 +229,12 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
     file: string,
     entry: string,
     uses: AssetUse[],
+    fileIdentity: string,
   ): Promise<{ status: number; body: AssetRemovalResult }> {
     const changedSlides: string[] = [];
+    if (!(await isConfirmedAsset(file, fileIdentity))) {
+      return { status: 409, body: { error: 'The asset file has changed.', changedSlides } };
+    }
     for (const {
       usage: { slideId },
       served,
@@ -260,7 +291,7 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
       }
     }
     try {
-      const removed = await removeAsset(scope, filename, file, entry, true);
+      const removed = await removeAsset(scope, filename, file, entry, true, fileIdentity);
       return { status: removed.status, body: { ...removed.body, changedSlides } };
     } catch (error) {
       server.config.logger.error(`[open-slide] Could not remove ${filename}: ${String(error)}`);
@@ -323,12 +354,12 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           const asset = await publicAsset(file);
           const removal = asset && (await assetRemovalPlan(scope, filename, file, asset));
           if (!asset || !removal) return json(res, 404, { error: 'asset not found' });
-          const { plan, uses } = removal;
+          const { plan, uses, fileIdentity } = removal;
           if (revision === undefined) return json(res, 200, plan);
           if (plan.revision !== revision || plan.usages.some((usage) => usage.manual)) {
             return json(res, 409, { error: 'The asset or its references have changed.', plan });
           }
-          const result = await applyRemoval(scope, filename, file, asset.entry, uses);
+          const result = await applyRemoval(scope, filename, file, asset.entry, uses, fileIdentity);
           return json(res, result.status, result.body);
         });
       }
