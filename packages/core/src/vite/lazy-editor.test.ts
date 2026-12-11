@@ -81,8 +81,11 @@ function jsonRequest(
 
 async function startVite(
   editorActionSourceDir?: string,
-  base?: string,
-  editorActionBroadcasts = true,
+  {
+    base,
+    editorActionBroadcasts = true,
+    hostRelay = true,
+  }: { base?: string; editorActionBroadcasts?: boolean; hostRelay?: boolean } = {},
 ) {
   const config = await createViteConfig({
     userCwd: root,
@@ -90,7 +93,7 @@ async function startVite(
     mode: 'serve',
     editorActionBroadcasts,
     editorActionSourceDir,
-    editorActionRelay: relay,
+    editorActionRelay: hostRelay ? relay : undefined,
   });
   vite = await createServer(
     mergeConfig(config, {
@@ -1293,7 +1296,7 @@ describe('lazy editor source and revisions', () => {
 
   it('publishes qualifying direct opens only beneath the configured base path', async () => {
     await stopVite();
-    await startVite('authoring', '/slides-preview/');
+    await startVite('authoring', { base: '/slides-preview/' });
     await writeFile(authoring, initial.replace('Hello', 'Saved under subpath'));
     const options = { headers: { accept: 'text/html', 'sec-fetch-site': 'none' } };
     const wrongBase = await fetch(new URL('/s/example', origin), options);
@@ -1314,7 +1317,7 @@ describe('lazy editor source and revisions', () => {
     };
     await checkPrivate();
     await stopVite();
-    await startVite('authoring', undefined, false);
+    await startVite('authoring', { editorActionBroadcasts: false });
     await checkPrivate();
   });
 
@@ -1506,6 +1509,46 @@ describe('lazy editor source and revisions', () => {
     const saved = await readFile(authoring, 'utf8');
     expect(saved).toContain('Still saved');
     expect(await readFile(compiled, 'utf8')).toBe(saved);
+  });
+
+  it('publishes split-source saves when neither the host relay nor Vite socket is connected', async () => {
+    await stopVite();
+    await startVite('authoring', { hostRelay: false });
+    const notes = await jsonRequest(
+      '/__notes',
+      { index: 0, text: 'Notes with no WebSocket', editorClientId },
+      'PUT',
+    );
+    expect(notes.status).toBe(200);
+    await expect(notes.json()).resolves.toMatchObject({ changed: true, published: true });
+    let served = await readFile(compiled, 'utf8');
+    expect(served).toContain('Notes with no WebSocket');
+
+    const edit = (value: string) => ({
+      line: 3,
+      column: 4,
+      editorTarget: 'headline',
+      ops: [{ kind: 'set-text', value }],
+    });
+    const single = await jsonRequest('/__edit', {
+      ...edit('Single edit with no WebSocket'),
+      baseRevision: revisionOf(served),
+      editorClientId,
+    });
+    expect(single.status).toBe(200);
+    await expect(single.json()).resolves.toMatchObject({ changed: true, published: true });
+    served = await readFile(compiled, 'utf8');
+    expect(served).toContain('Single edit with no WebSocket');
+
+    const batch = await jsonRequest('/__edit/batch', {
+      edits: [edit('Batch edit with no WebSocket')],
+      baseRevision: revisionOf(served),
+      editorClientId,
+    });
+    expect(batch.status).toBe(200);
+    await expect(batch.json()).resolves.toMatchObject({ changed: true, published: true });
+    expect(await readFile(compiled, 'utf8')).toBe(await readFile(authoring, 'utf8'));
+    expect(await readFile(compiled, 'utf8')).toContain('Batch edit with no WebSocket');
   });
 
   it.each(['edit', 'batch', 'notes'] as const)(

@@ -127,20 +127,22 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     results: BatchEditResult[],
     editorClientId?: string,
   ): Promise<EditorSaveDelivery> {
-    const message = ctx.editorActionBroadcasts
-      ? describeEditorActions(
-          slideId,
-          source,
-          updated,
-          edits,
-          results,
-          editorSlideInstance(ctx.slidesRoot, slideId),
-        )
-      : null;
+    const relay = ctx.editorActionRelay;
+    const message =
+      ctx.editorActionBroadcasts && (relay || !sourceRoot)
+        ? describeEditorActions(
+            slideId,
+            source,
+            updated,
+            edits,
+            results,
+            editorSlideInstance(ctx.slidesRoot, slideId),
+          )
+        : null;
     await fs.writeFile(file, updated, 'utf8');
     if (message && coversEditorEdits(message, edits)) {
-      if (ctx.editorActionRelay) message.editorClientId = actionOrigin(editorClientId);
-      const receipt = await broadcastEditorActions(server, message, ctx.editorActionRelay);
+      if (relay) message.editorClientId = actionOrigin(editorClientId);
+      const receipt = await broadcastEditorActions(server, message, relay);
       if (receipt) return receipt.editorClientId ? { editorActions: receipt } : {};
     }
     return publishForResponse(server, slideId, updated);

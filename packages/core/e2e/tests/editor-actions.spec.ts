@@ -579,6 +579,38 @@ test('retirement keeps retry after an outage and advances from deletion to clean
   expect(attempts).toBe(2);
 });
 
+test('retirement discovery reconciles lost deletion and cleanup responses', async ({ page }) => {
+  const revision = 'd'.repeat(64);
+  let kind: 'deletion' | 'cleanup' | undefined = 'deletion';
+  await page.route('**/__slides/retirements', (route) =>
+    route.fulfill({
+      json: {
+        retirements: kind
+          ? [{ slideId: 'retired-example', kind, retirementRevision: revision }]
+          : [],
+      },
+    }),
+  );
+  await page.route(`**/__slides/retired-example?retirement=${revision}`, (route) => {
+    kind = 'cleanup';
+    return route.abort();
+  });
+  await page.route(`**/__slides/retired-example/retired?revision=${revision}`, (route) => {
+    kind = undefined;
+    return route.abort();
+  });
+
+  await page.goto('/');
+  const deletion = page.getByRole('button', { name: 'Retry deletion', exact: true });
+  const cleanup = page.getByRole('button', { name: 'Retry cleanup', exact: true });
+  await deletion.click();
+  await expect(cleanup).toBeVisible();
+  await expect(deletion).toHaveCount(0);
+  await cleanup.click();
+  await expect(cleanup).toHaveCount(0);
+  expect(kind).toBeUndefined();
+});
+
 test('a fresh module clears the stale navigation warning without a page reload', async ({
   page,
 }) => {

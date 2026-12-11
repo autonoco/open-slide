@@ -94,6 +94,9 @@ type Retirement =
 
 const retirementReads = new Set<Set<string>>();
 const retirementRetries = new Set<string>();
+const retirementNotices = new Map<string, RetryableRetirement>();
+let startedRetirementRead = 0;
+let appliedRetirementRead = 0;
 
 function retirementKey(slideId: string, revision: string) {
   return `retirement:${slideId}:${revision}`;
@@ -106,17 +109,45 @@ function invalidateRetirementReads(slideId: string, revision: string) {
   }
 }
 
+function dismissRetirementNotice(
+  slideId: string,
+  revision: string,
+  kind: RetryableRetirement['kind'],
+) {
+  const visible = retirementNotices.get(slideId);
+  if (visible?.retirementRevision === revision && visible.kind === kind) {
+    retirementNotices.delete(slideId);
+  }
+  toast.dismiss(`${retirementKey(slideId, revision)}:${kind}`);
+}
+
 async function showPendingRetirements() {
   const stale = new Set<string>();
+  const read = ++startedRetirementRead;
   retirementReads.add(stale);
   try {
-    const retirements = await requestJson<{ retirements: Retirement[] }>(
+    const { retirements } = await requestJson<{ retirements: Retirement[] }>(
       'GET',
       '/__slides/retirements',
     );
-    for (const retirement of retirements.retirements) {
+    if (read < appliedRetirementRead) return;
+    const listedSlides = new Set(retirements.map(({ slideId }) => slideId));
+    appliedRetirementRead = read;
+    for (const { slideId, retirementRevision, kind } of retirementNotices.values()) {
+      if (!listedSlides.has(slideId) && !stale.has(retirementKey(slideId, retirementRevision))) {
+        invalidateRetirementReads(slideId, retirementRevision);
+        dismissRetirementNotice(slideId, retirementRevision, kind);
+      }
+    }
+    for (const retirement of retirements) {
       const key = retirementKey(retirement.slideId, retirement.retirementRevision ?? 'unavailable');
-      if (stale.has(key)) continue;
+      const visible = retirementNotices.get(retirement.slideId);
+      if (
+        stale.has(key) ||
+        (visible && stale.has(retirementKey(visible.slideId, visible.retirementRevision)))
+      ) {
+        continue;
+      }
       if (retirement.kind === 'unavailable') {
         toast.warning(
           `Could not inspect retired slide "${retirement.slideId}". Reopen the editor to try again.`,
@@ -158,7 +189,7 @@ async function deleteSlideReq(slideId: string, retirementRevision?: string) {
   }
   if (retirementRevision && (res.ok || res.status === 409)) {
     invalidateRetirementReads(slideId, retirementRevision);
-    toast.dismiss(`${retirementKey(slideId, retirementRevision)}:deletion`);
+    dismissRetirementNotice(slideId, retirementRevision, 'deletion');
   }
   if (!res.ok) throw new Error(result.error ?? `DELETE ${path} ${res.status}`);
   if (result.cleanupPending && result.retirementRevision) {
@@ -173,6 +204,12 @@ async function deleteSlideReq(slideId: string, retirementRevision?: string) {
 
 function showRetirementNotice(retirement: RetryableRetirement) {
   const { slideId, retirementRevision, kind } = retirement;
+  const visible = retirementNotices.get(slideId);
+  if (visible && (visible.retirementRevision !== retirementRevision || visible.kind !== kind)) {
+    invalidateRetirementReads(slideId, visible.retirementRevision);
+    dismissRetirementNotice(slideId, visible.retirementRevision, visible.kind);
+  }
+  retirementNotices.set(slideId, retirement);
   const key = retirementKey(slideId, retirementRevision);
   const id = `${key}:${kind}`;
   const cleaning = kind === 'cleanup';
@@ -200,7 +237,7 @@ function showRetirementNotice(retirement: RetryableRetirement) {
               throw new Error(`Cleanup failed (HTTP ${res.status}).`);
             }
             invalidateRetirementReads(slideId, retirementRevision);
-            toast.dismiss(id);
+            dismissRetirementNotice(slideId, retirementRevision, kind);
             if (!res.ok) await showPendingRetirements();
           } catch (error) {
             toast.error(String((error as Error).message));

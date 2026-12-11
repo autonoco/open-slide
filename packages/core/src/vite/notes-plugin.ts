@@ -247,22 +247,23 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
             return json(res, 400, { error: 'invalid layout' });
           }
 
+          const relay = opts.editorActionRelay;
           const onWrite = opts.editorActionSourceDir
             ? async (before: string, after: string): Promise<EditorSaveDelivery> => {
-                const receipt = await broadcastEditorActions(
-                  server,
-                  {
-                    slideId,
-                    editorClientId: opts.editorActionRelay
-                      ? actionOrigin(body.editorClientId)
-                      : undefined,
-                    baseRevision: source.revision(slideId, before),
-                    revision: source.revision(slideId, after),
-                    actions: [],
-                  },
-                  opts.editorActionRelay,
-                );
-                if (receipt) return receipt.editorClientId ? { editorActions: receipt } : {};
+                if (relay) {
+                  const receipt = await broadcastEditorActions(
+                    server,
+                    {
+                      slideId,
+                      editorClientId: actionOrigin(body.editorClientId),
+                      baseRevision: source.revision(slideId, before),
+                      revision: source.revision(slideId, after),
+                      actions: [],
+                    },
+                    relay,
+                  );
+                  if (receipt) return { editorActions: receipt };
+                }
                 return source.publishForResponse(server, slideId, after);
               }
             : undefined;
