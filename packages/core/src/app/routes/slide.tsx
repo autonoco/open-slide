@@ -360,6 +360,7 @@ export function Slide() {
               .catch(() => ({ error: res.statusText }))) as SlidePublicationResult & {
               error?: string;
               layout?: string;
+              pageRevision?: string;
             };
             if (!res.ok) {
               const message = body.error ?? `HTTP ${res.status}`;
@@ -368,9 +369,9 @@ export function Slide() {
             }
             if (routedRef.current === slideId) {
               offerSlidePublication(slideId, 'Page changes saved. Publication is pending.', body);
-              if (body.published !== false && body.layout) {
+              if (body.published !== false && body.pageRevision) {
                 setDeck((current) =>
-                  current.pages === moved ? { ...current, layout: body.layout } : current,
+                  current.pages === moved ? { ...current, layout: body.pageRevision } : current,
                 );
               }
             }

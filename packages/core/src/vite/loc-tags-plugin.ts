@@ -102,12 +102,14 @@ export function locTagsPlugin(opts: LocTagsPluginOptions): Plugin {
         !rest.length &&
         /^index\.[jt]sx?$/.test(entry) &&
         SLIDE_ID_RE.test(slideId);
-      const revision = broadcast
-        ? editorSourceRevision(code, editorSlideInstance(slidesRoot, slideId))
-        : undefined;
+      const instance = broadcast ? editorSlideInstance(slidesRoot, slideId) : undefined;
+      const revision = broadcast ? editorSourceRevision(code, instance) : undefined;
       const next = injectLocTags(code, broadcast ? slideId : undefined, revision);
       if (revision) {
-        const editor = { revision, layout: pageLayoutOfSource(code) };
+        const editor = {
+          revision,
+          layout: editorSourceRevision(pageLayoutOfSource(code), instance),
+        };
         return {
           code: `${next ?? code}\nexport const __openSlideEditor = ${JSON.stringify(editor)};\n`,
           map: null,

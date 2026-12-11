@@ -9,6 +9,7 @@ import { createServer, mergeConfig, type ViteDevServer } from 'vite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EditorActionRelay } from '../app/lib/editor-action-protocol.ts';
 import { pageLayoutOfSource } from '../editing/slide-ops.ts';
+import { foldersManifestPath, readManifest, writeManifest } from '../files/folders.ts';
 import { createViteConfig } from './config.ts';
 import { editorSlideInstance, editorSourceRevision } from './editor-actions.ts';
 import * as fileLocks from './file-lock.ts';
@@ -50,6 +51,15 @@ async function writeFixture(directory: string, id = slideId): Promise<string> {
 
 function revisionOf(source: string, id = slideId) {
   return editorSourceRevision(source, editorSlideInstance(path.join(root, 'compiled'), id));
+}
+
+function pageRevisionOf(source: string) {
+  return revisionOf(pageLayoutOfSource(source));
+}
+
+function retiredRevision() {
+  const retiredRoot = path.join(root, 'compiled', '.open-slide-retired');
+  return editorSourceRevision(slideId, editorSlideInstance(retiredRoot, slideId));
 }
 
 function jsonRequest(
@@ -226,7 +236,12 @@ describe('lazy editor source and revisions', () => {
       baseRevision: revisionOf(latest),
     });
     expect(safe.status).toBe(200);
-    await expect(safe.json()).resolves.toEqual({ ok: true, changed: true, published: true });
+    await expect(safe.json()).resolves.toEqual({
+      ok: true,
+      changed: true,
+      published: true,
+      publicationOrder: expect.any(Number),
+    });
     const result = await readFile(authoring, 'utf8');
     expect(result).toContain("color: 'blue' }}>Intended target");
     expect(result).toContain('<p>Neighbor C</p>');
@@ -237,7 +252,7 @@ describe('lazy editor source and revisions', () => {
       '/__slides/example/pages/0/duplicate',
       {},
       'POST',
-      pageLayoutOfSource(initial),
+      pageRevisionOf(initial),
     );
     expect(page.status).toBe(200);
     await page.json();
@@ -253,7 +268,7 @@ describe('lazy editor source and revisions', () => {
     const { id } = await comment.json();
     await expect(
       (await jsonRequest(`/__comments/${id}`, { text: 'Updated comment' }, 'PUT')).json(),
-    ).resolves.toEqual({ ok: true, published: true });
+    ).resolves.toEqual({ ok: true, published: true, publicationOrder: expect.any(Number) });
     const saved = await readFile(authoring, 'utf8');
     expect(saved).not.toBe(withPage);
     const opened = await fetch(new URL('/s/example', origin), {
@@ -331,7 +346,10 @@ describe('lazy editor source and revisions', () => {
     try {
       const interrupted = await jsonRequest('/__slides/example', {}, 'DELETE');
       expect(interrupted.ok).toBe(false);
-      await expect(interrupted.json()).resolves.toMatchObject({ retirementPending: true });
+      await expect(interrupted.json()).resolves.toMatchObject({
+        retirementPending: true,
+        retirementRevision: retiredRevision(),
+      });
       expect(await readFile(authoring, 'utf8')).toBe(initial);
       await expect(readFile(compiled, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
       expect(await readFile(path.join(retired, 'assets', 'keep.png'), 'utf8')).toBe('local asset');
@@ -347,7 +365,9 @@ describe('lazy editor source and revisions', () => {
     } finally {
       spy.mockRestore();
     }
-    expect((await jsonRequest('/__slides/example?retirement=pending', {}, 'DELETE')).ok).toBe(true);
+    expect(
+      (await jsonRequest(`/__slides/example?retirement=${retiredRevision()}`, {}, 'DELETE')).ok,
+    ).toBe(true);
     await expect(readFile(path.join(retired, 'assets', 'keep.png'), 'utf8')).rejects.toMatchObject({
       code: 'ENOENT',
     });
@@ -459,7 +479,7 @@ describe('lazy editor source and revisions', () => {
     });
   });
 
-  it.each(['interrupted', 'committed', 'modified'] as const)(
+  it.each(['interrupted', 'committed', 'modified', 'same process'] as const)(
     'recovers a %s slide installation after the owner exits',
     async (state) => {
       const id = 'interrupted-copy';
@@ -468,7 +488,8 @@ describe('lazy editor source and revisions', () => {
       const seed = path.join(root, 'authoring', '.open-slide-stage-interrupted.tmp');
       const savedDir = path.join(root, 'authoring', id);
       const liveDir = path.join(root, 'compiled', id);
-      const pid = spawnSync(process.execPath, ['-e', '']).pid;
+      const pid =
+        state === 'same process' ? process.pid : spawnSync(process.execPath, ['-e', '']).pid;
       expect(pid).toBeGreaterThan(0);
       await mkdir(staged, { recursive: true });
       await mkdir(savedDir);
@@ -718,6 +739,30 @@ describe('lazy editor source and revisions', () => {
     expect(await readFile(path.join(assetDir, 'shared.png'), 'utf8')).toBe('image');
   });
 
+  it.each(['saved', 'served'] as const)(
+    'rejects an asset rename while the %s copy imports it',
+    async (copy) => {
+      const dir = path.join(root, 'assets');
+      await mkdir(dir);
+      const oldFile = path.join(dir, 'original.png');
+      await writeFile(oldFile, 'image');
+      await writeFile(
+        copy === 'saved' ? authoring : compiled,
+        `import photo from '@assets/original.png';\n${initial}`,
+      );
+      const renamed = await jsonRequest(
+        '/__assets/@global/original.png',
+        { name: 'renamed.png' },
+        'PATCH',
+      );
+      expect(renamed.status).toBe(409);
+      expect(await readFile(oldFile, 'utf8')).toBe('image');
+      await expect(fs.stat(path.join(dir, 'renamed.png'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    },
+  );
+
   it('reports a served-only manual asset use without modifying the saved copy', async () => {
     const assetDir = path.join(root, 'assets');
     await mkdir(assetDir);
@@ -952,7 +997,7 @@ describe('lazy editor source and revisions', () => {
         '/__slides/example/pages/0/duplicate',
         {},
         'POST',
-        pageLayoutOfSource(initial),
+        pageRevisionOf(initial),
       );
       expect(response.ok).toBe(true);
       await expect(response.json()).resolves.toMatchObject({ ok: true, published: false });
@@ -963,7 +1008,7 @@ describe('lazy editor source and revisions', () => {
         '/__slides/example/pages/0',
         {},
         'DELETE',
-        pageLayoutOfSource(initial),
+        pageRevisionOf(initial),
       );
       expect(staleDelete.status).toBe(409);
       expect(await readFile(authoring, 'utf8')).toBe(savedLayout);
@@ -975,20 +1020,20 @@ describe('lazy editor source and revisions', () => {
       '/__slides/example/pages/0',
       {},
       'DELETE',
-      pageLayoutOfSource(initial),
+      pageRevisionOf(initial),
     );
     expect(recovering.status).toBe(409);
     expect(await readFile(authoring, 'utf8')).toBe(saved);
     expect(await readFile(compiled, 'utf8')).toBe(saved);
     expect(
-      (await jsonRequest('/__slides/example/pages/0', {}, 'DELETE', pageLayoutOfSource(saved))).ok,
+      (await jsonRequest('/__slides/example/pages/0', {}, 'DELETE', pageRevisionOf(saved))).ok,
     ).toBe(true);
   });
 
   it('rejects stale page commands after identical component slots reorder', async () => {
     const repeated =
       "const Page = () => <p>Hello</p>;\nexport const notes = ['First', 'Second'];\nexport default [Page, Page];\n";
-    const original = pageLayoutOfSource(repeated);
+    const original = pageRevisionOf(repeated);
     await writeFile(authoring, repeated);
     await writeFile(compiled, repeated);
     const rename = fs.rename;
@@ -1005,7 +1050,7 @@ describe('lazy editor source and revisions', () => {
       );
       await expect(reordered.json()).resolves.toMatchObject({ published: false });
       const saved = await readFile(authoring, 'utf8');
-      expect(pageLayoutOfSource(saved)).not.toBe(original);
+      expect(pageRevisionOf(saved)).not.toBe(original);
       expect(saved).toMatch(/'Second'[^']+'First'/);
       expect((await jsonRequest('/__slides/example/pages/0', {}, 'DELETE', original)).status).toBe(
         409,
@@ -1019,11 +1064,11 @@ describe('lazy editor source and revisions', () => {
   it('requires a page layout but keeps it valid across single-root notes saves', async () => {
     await stopVite();
     await startVite();
-    const layout = pageLayoutOfSource(initial);
+    const layout = pageRevisionOf(initial);
     const route = '/__slides/example/pages/0/add';
     expect((await jsonRequest(route, {})).status).toBe(409);
     expect((await jsonRequest('/__notes', { index: 0, text: 'New note' }, 'PUT')).ok).toBe(true);
-    expect(pageLayoutOfSource(await readFile(compiled, 'utf8'))).toBe(layout);
+    expect(pageRevisionOf(await readFile(compiled, 'utf8'))).toBe(layout);
     expect((await jsonRequest(route, {}, 'POST', layout)).ok).toBe(true);
     expect(await readFile(compiled, 'utf8')).toContain('New note');
   });
@@ -1082,6 +1127,34 @@ describe('lazy editor source and revisions', () => {
     });
     expect(stale.status).toBe(409);
     expect(await readFile(authoring, 'utf8')).toBe(initial);
+  });
+
+  it('leaves the replacement source unpublished when an old tab submits changes', async () => {
+    const originalRevision = revisionOf(initial);
+    const originalPageRevision = pageRevisionOf(initial);
+    expect((await jsonRequest('/__slides/example', {}, 'DELETE')).ok).toBe(true);
+    await writeFixture('compiled');
+    await writeFixture('authoring');
+    const pending = initial
+      .replace('Hello', 'Private replacement text')
+      .replace('export default [Page]', 'export default [Page, Page]');
+    await writeFile(authoring, pending);
+    const edit = { line: 3, column: 4, ops: [{ kind: 'set-text', value: 'Stale edit' }] };
+    for (const response of await Promise.all([
+      jsonRequest('/__edit', { ...edit, baseRevision: originalRevision }),
+      jsonRequest('/__edit/batch', { edits: [edit], baseRevision: originalRevision }),
+      jsonRequest('/__comments/add', {
+        line: 3,
+        text: 'Stale comment',
+        baseRevision: originalRevision,
+      }),
+      jsonRequest('/__slides/example/pages/0/add', {}, 'POST', originalPageRevision),
+    ])) {
+      expect(response.status).toBe(409);
+      await response.json();
+    }
+    expect(await readFile(compiled, 'utf8')).toBe(initial);
+    expect(await readFile(authoring, 'utf8')).toBe(pending);
   });
 
   it('rejects a publication retry from a deck whose ID has been reused', async () => {
@@ -1172,6 +1245,7 @@ describe('lazy editor source and revisions', () => {
 
   it('reports retired files separately and retries cleanup without deleting a live slide', async () => {
     const retired = path.join(root, 'compiled', '.open-slide-retired', slideId);
+    let cleanupRevision = '';
     const remove = fs.rm;
     const spy = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
       if (file === retired) throw new Error('retired files unavailable');
@@ -1179,19 +1253,72 @@ describe('lazy editor source and revisions', () => {
     });
     try {
       const response = await jsonRequest('/__slides/example', {}, 'DELETE');
-      await expect(response.json()).resolves.toEqual({ ok: true, cleanupPending: true });
+      cleanupRevision = retiredRevision();
+      await expect(response.json()).resolves.toEqual({
+        ok: true,
+        cleanupPending: true,
+        retirementRevision: cleanupRevision,
+      });
       expect(await readFile(path.join(retired, 'index.tsx'), 'utf8')).toBe(initial);
     } finally {
       spy.mockRestore();
     }
-    expect((await jsonRequest('/__slides/example/retired', {}, 'DELETE')).ok).toBe(true);
+    expect(
+      (await jsonRequest(`/__slides/example/retired?revision=${cleanupRevision}`, {}, 'DELETE')).ok,
+    ).toBe(true);
     await expect(readFile(path.join(retired, 'index.tsx'), 'utf8')).rejects.toMatchObject({
       code: 'ENOENT',
     });
     await writeFixture('compiled');
     await writeFixture('authoring');
-    expect((await jsonRequest('/__slides/example/retired', {}, 'DELETE')).status).toBe(409);
+    expect(
+      (await jsonRequest(`/__slides/example/retired?revision=${cleanupRevision}`, {}, 'DELETE'))
+        .status,
+    ).toBe(409);
     expect(await readFile(authoring, 'utf8')).toBe(initial);
+  });
+
+  it('keeps a replacement retirement reserved until its folder assignment is cleared', async () => {
+    const retired = path.join(root, 'compiled', '.open-slide-retired', slideId);
+    const remove = fs.rm;
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+      if (file === retired) throw new Error('retired files unavailable');
+      return remove(file, options);
+    });
+    let previousRevision: string;
+    try {
+      const first = await jsonRequest('/__slides/example', {}, 'DELETE');
+      expect(first.ok).toBe(true);
+      const body = await first.json();
+      previousRevision = body.retirementRevision;
+      expect(previousRevision).toBe(retiredRevision());
+    } finally {
+      spy.mockRestore();
+    }
+
+    const cleanup = (revision: string) =>
+      jsonRequest(`/__slides/example/retired?revision=${revision}`, {}, 'DELETE');
+    expect((await cleanup(previousRevision)).ok).toBe(true);
+    await writeFixture('compiled');
+    await writeFixture('authoring');
+    await fs.rename(path.dirname(compiled), retired);
+    await rm(path.dirname(authoring), { recursive: true });
+    const manifestPath = foldersManifestPath(path.join(root, 'compiled'));
+    await writeManifest(manifestPath, {
+      folders: [{ id: 'folder-a', name: 'Folder A', icon: { type: 'color', value: 'blue' } }],
+      assignments: { [slideId]: 'folder-a' },
+    });
+    const currentRevision = retiredRevision();
+    expect(currentRevision).not.toBe(previousRevision);
+    expect((await cleanup(previousRevision)).status).toBe(409);
+    expect((await cleanup(currentRevision)).status).toBe(409);
+    expect(await readFile(path.join(retired, 'index.tsx'), 'utf8')).toBe(initial);
+    expect((await readManifest(manifestPath)).assignments).toEqual({ [slideId]: 'folder-a' });
+    expect(
+      (await jsonRequest(`/__slides/example?retirement=${currentRevision}`, {}, 'DELETE')).ok,
+    ).toBe(true);
+    expect((await readManifest(manifestPath)).assignments).toEqual({});
+    await expect(fs.stat(retired)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('retires deleted authoring content before another slide uses the same ID', async () => {
@@ -1235,7 +1362,12 @@ describe('lazy editor source and revisions', () => {
       ops: [{ kind: 'set-text', value: 'Still saved' }],
     });
     expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toEqual({ ok: true, changed: true, published: true });
+    await expect(response.json()).resolves.toEqual({
+      ok: true,
+      changed: true,
+      published: true,
+      publicationOrder: expect.any(Number),
+    });
     const saved = await readFile(authoring, 'utf8');
     expect(saved).toContain('Still saved');
     expect(await readFile(compiled, 'utf8')).toBe(saved);
@@ -1301,7 +1433,12 @@ describe('lazy editor source and revisions', () => {
     const [first, second] = await Promise.all([notes, next]);
     expect(first.status).toBe(200);
     expect(second.status).toBe(200);
-    await expect(first.json()).resolves.toEqual({ ok: true, changed: true, published: true });
+    await expect(first.json()).resolves.toEqual({
+      ok: true,
+      changed: true,
+      published: true,
+      publicationOrder: expect.any(Number),
+    });
     await expect(second.json()).resolves.toEqual({ ok: true, changed: true });
     expect(signal.aborted).toBe(true);
     const saved = await readFile(authoring, 'utf8');

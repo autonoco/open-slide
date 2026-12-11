@@ -91,13 +91,17 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
       if (ctx.editorActionBroadcasts && typeof visibleRevision !== 'string') return stale;
       const served = publication ? await source.readPublished(slideId) : saved;
       if (served === null) return 'The published slide is unavailable.';
-      if (pageLayoutOfSource(saved) !== pageLayoutOfSource(served)) {
+      const servedLayout = pageLayoutOfSource(served);
+      if (
+        ctx.editorActionBroadcasts &&
+        visibleRevision !== source.revision(slideId, servedLayout)
+      ) {
+        return stale;
+      }
+      if (pageLayoutOfSource(saved) !== servedLayout) {
         if (!(await source.publishSaved(server, slideId, saved))) {
           return 'The saved pages could not be published. Reopen the slide after publication is restored.';
         }
-        return stale;
-      }
-      if (ctx.editorActionBroadcasts && visibleRevision !== pageLayoutOfSource(served)) {
         return stale;
       }
     };
@@ -170,11 +174,13 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           currentPageLayout(slideId, req.headers['x-open-slide-page-layout']),
         );
         if (!result.ok) return json(res, result.status, { error: result.error });
+        const layout = pageLayoutOfSource(result.source);
         return json(res, 200, {
           ok: true,
           slideId,
           order,
-          layout: pageLayoutOfSource(result.source),
+          layout,
+          pageRevision: ctx.editorActionBroadcasts ? source.revision(slideId, layout) : undefined,
           ...result.publication,
         });
       }
@@ -239,11 +245,13 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           currentPageLayout(slideId, req.headers['x-open-slide-page-layout']),
         );
         if (!result.ok) return json(res, result.status, { error: result.error });
+        const layout = pageLayoutOfSource(result.source);
         return json(res, 200, {
           ok: true,
           slideId,
           index: pageIndex,
-          layout: pageLayoutOfSource(result.source),
+          layout,
+          pageRevision: ctx.editorActionBroadcasts ? source.revision(slideId, layout) : undefined,
           ...result.publication,
         });
       }
@@ -311,10 +319,11 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             if (revision !== source.revision(slideId, saved)) {
               return json(res, 409, { error: 'The saved slide revision has changed.' });
             }
-            if (!(await source.publishSaved(server, slideId, saved))) {
+            const result = await source.publishForResponse(server, slideId, saved);
+            if (result.published === false) {
               return json(res, 503, { error: 'The saved slide could not be published.' });
             }
-            return json(res, 200, { ok: true });
+            return json(res, 200, { ok: true, ...result });
           }),
         );
       }
@@ -323,11 +332,18 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
       if (retiredMatch && method === 'DELETE' && publication) {
         const requestCheck = validateMutationRequest(req);
         if (!requestCheck.ok) return json(res, requestCheck.status, { error: requestCheck.error });
+        const revision = url.searchParams.get('revision');
+        if (!revision || !/^[a-f0-9]{64}$/.test(revision)) {
+          return json(res, 400, { error: 'missing retirement revision' });
+        }
         const slideId = retiredMatch[1];
         const entry = source.entry(slideId);
         if (!entry) return json(res, 400, { error: 'invalid slideId' });
         return await lifecycle(() =>
           withFileLock(entry, async () => {
+            if (source.retiredRevision(slideId) !== revision) {
+              return json(res, 409, { error: 'The retired slide has changed.' });
+            }
             for (const dir of [path.dirname(entry), path.join(ctx.slidesRoot, slideId)]) {
               try {
                 await fs.lstat(dir);
@@ -337,6 +353,12 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
               } catch (error) {
                 if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
               }
+            }
+            const manifest = await readManifest(ctx.manifestPath);
+            if (Object.hasOwn(manifest.assignments, slideId)) {
+              return json(res, 409, {
+                error: 'Finish deleting the slide before cleaning up its files.',
+              });
             }
             await source.removeRetired(slideId);
             return json(res, 200, { ok: true });
@@ -398,24 +420,28 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (!entry) return json(res, 400, { error: 'invalid slideId' });
         return await lifecycle(() =>
           withFileLock(entry, async () => {
+            let retirementRevision: string | undefined;
             if (publication && ctx.editorActionSourceRoot) {
-              if (url.searchParams.get('retirement') === 'pending') {
+              const retryRevision = url.searchParams.get('retirement');
+              if (retryRevision !== null) {
                 const live = await fs
                   .lstat(path.join(ctx.slidesRoot, slideId, 'index.tsx'))
                   .catch((error) => {
                     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
                     throw error;
                   });
-                if (live || !(await source.hasRetired(slideId))) {
+                if (live || source.retiredRevision(slideId) !== retryRevision) {
                   return json(res, 409, { error: 'This slide has no pending deletion.' });
                 }
               }
               // Keep local assets recoverable until deletion of the authoring copy succeeds.
               await source.retirePublished(slideId);
+              retirementRevision = source.retiredRevision(slideId);
               if (!(await rmSlideDir(ctx.editorActionSourceRoot, slideId))) {
                 return json(res, 503, {
                   error: 'The slide is offline, but its saved files remain. Retry deletion.',
                   retirementPending: true,
+                  retirementRevision,
                 });
               }
             } else if (!(await rmSlideDir(ctx.slidesRoot, slideId))) {
@@ -431,7 +457,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
                 server.config.logger.warn(
                   `[open-slide] Could not remove retired files for ${slideId}: ${String(error)}`,
                 );
-                return json(res, 200, { ok: true, cleanupPending: true });
+                return json(res, 200, { ok: true, cleanupPending: true, retirementRevision });
               }
             }
             return json(res, 200, { ok: true });

@@ -17,9 +17,31 @@ describe('slide publication notices', () => {
 
   it('dismisses an older pending notice when publication succeeds', () => {
     const id = 'confirmed';
-    offerSlidePublication(id, 'Saved first', { published: false, publicationRevision: 'first' });
-    offerSlidePublication(id, 'Next save', { published: true });
+    offerSlidePublication(id, 'Saved first', {
+      published: false,
+      publicationRevision: 'first',
+      publicationOrder: 1,
+    });
+    offerSlidePublication(id, 'Next save', { published: true, publicationOrder: 2 });
     expect(toast.dismiss).toHaveBeenCalledExactlyOnceWith(`slide-publication:${id}`);
+  });
+
+  it('ignores older publication results that arrive after a newer warning', () => {
+    const id = 'out-of-order';
+    offerSlidePublication(id, 'Latest save', {
+      published: false,
+      publicationRevision: 'latest',
+      publicationOrder: 3,
+    });
+    offerSlidePublication(id, 'Older success', { published: true, publicationOrder: 2 });
+    offerSlidePublication(id, 'Oldest failure', {
+      published: false,
+      publicationRevision: 'oldest',
+      publicationOrder: 1,
+    });
+    expect(toast.dismiss).not.toHaveBeenCalled();
+    expect(toast.warning).toHaveBeenCalledTimes(1);
+    expect(toast.warning.mock.lastCall?.[0]).toBe('Latest save');
   });
 
   it('keeps the current retry when an older retry fails later', async () => {
@@ -30,11 +52,19 @@ describe('slide publication notices', () => {
     const fetch = vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce(new Response());
     vi.stubGlobal('fetch', fetch);
     const id = 'race';
-    offerSlidePublication(id, 'Saved first', { published: false, publicationRevision: 'first' });
+    offerSlidePublication(id, 'Saved first', {
+      published: false,
+      publicationRevision: 'first',
+      publicationOrder: 1,
+    });
     const oldRetry = toast.warning.mock.lastCall?.[1].action;
     expect(oldRetry).toBeDefined();
     const completion = oldRetry?.onClick();
-    offerSlidePublication(id, 'Saved next', { published: false, publicationRevision: 'next' });
+    offerSlidePublication(id, 'Saved next', {
+      published: false,
+      publicationRevision: 'next',
+      publicationOrder: 2,
+    });
     const newRetry = toast.warning.mock.lastCall?.[1].action;
     fail(new Error('request failed'));
     await completion;

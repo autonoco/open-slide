@@ -41,8 +41,9 @@ export type EditorActions = {
 };
 
 export type SlidePublicationResult =
-  | { published?: true; publicationRevision?: never }
-  | { published: false; publicationRevision: string };
+  | { published?: never; publicationOrder?: never; publicationRevision?: never }
+  | { published: true; publicationOrder: number; publicationRevision?: never }
+  | { published: false; publicationOrder: number; publicationRevision: string };
 
 export type EditorSaveDelivery = SlidePublicationResult & { editorActions?: EditorActions };
 

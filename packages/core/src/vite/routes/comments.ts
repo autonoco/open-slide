@@ -96,8 +96,11 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
             ctx.editorActionSourceRoot &&
             body.baseRevision !== slides.revision(slideId, source)
           ) {
-            await slides.publishSaved(server, slideId, source);
-            return json(res, 409, { error: 'The slide changed. Try again after it updates.' });
+            const served = await slides.readPublished(slideId);
+            if (served !== null && body.baseRevision === slides.revision(slideId, served)) {
+              await slides.publishSaved(server, slideId, source);
+            }
+            return json(res, 409, { error: 'The slide changed. Reopen it before saving.' });
           }
           const plan = findInsertion(source, line, body.column);
           if (!plan) {

@@ -259,6 +259,7 @@ test('a saved formatting edit offers publication retry without resaving the edit
         changed: true,
         results: [{ ok: true }],
         published: false,
+        publicationOrder: 1,
         publicationRevision: revision,
       },
     });
@@ -289,6 +290,7 @@ test('retrying publication leaves a pending formatting draft in the editor', asy
       json: {
         ok: true,
         published: false,
+        publicationOrder: 1,
         layout: 'saved-page-layout',
         publicationRevision: 'a'.repeat(64),
       },
@@ -328,7 +330,13 @@ test('a page command uses the saved layout while Vite still shows the old module
   const layouts: Array<string | null> = [];
   await page.route('**/__slides/edit-target/pages/*/add', async (route) => {
     layouts.push(await route.request().headerValue('x-open-slide-page-layout'));
-    await route.fulfill({ json: { ok: true, layout: `saved-${layouts.length}` } });
+    await route.fulfill({
+      json: {
+        ok: true,
+        layout: `notes-${layouts.length}`,
+        pageRevision: `saved-${layouts.length}`,
+      },
+    });
   });
   await openSlide(page, 'edit-target');
   const add = page.getByRole('button', { name: 'New page', exact: true });

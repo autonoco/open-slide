@@ -2,4 +2,4 @@
 "@open-slide/core": patch
 ---
 
-Keep buffered edits and publication retries tied to their original slide and recover interrupted slide creation.
+Keep buffered edits, publication retries, and cleanup tied to their original slide and recover interrupted creation.

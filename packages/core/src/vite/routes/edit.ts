@@ -50,7 +50,7 @@ type RestoreBody = { slideId?: string; token?: string; direction?: string };
 
 // A restore swaps the whole file, so it only runs while the file still holds
 // exactly what the journalled step left behind.
-type StructureStep = { file: string; before: string; after: string };
+type StructureStep = { file: string; before: string; after: string; instance?: string };
 const STRUCTURE_JOURNAL_LIMIT = 100;
 const structureJournal = new Map<string, StructureStep>();
 let structureSeq = 0;
@@ -151,9 +151,15 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     return revision !== sourceRevision(slideId, source);
   }
 
-  async function staleEditError(slideId: string, source: string, recover: boolean) {
-    if (recover && !(await publishSaved(server, slideId, source))) {
-      return 'The slide changed, and its saved version could not be published. Retry after publication is restored.';
+  async function staleEditError(slideId: string, source: string, visibleRevision?: string) {
+    if (visibleRevision) {
+      const served = await readPublished(slideId);
+      if (served === null || visibleRevision !== sourceRevision(slideId, served)) {
+        return 'The slide changed. Reopen it before saving.';
+      }
+      if (!(await publishSaved(server, slideId, source))) {
+        return 'The slide changed, and its saved version could not be published. Retry after publication is restored.';
+      }
     }
     return 'The slide changed. Wait for the updated slide before saving.';
   }
@@ -181,7 +187,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
 
           if (staleSource(slideId, source, body.baseRevision)) {
             return json(res, 409, {
-              error: await staleEditError(slideId, source, typeof body.baseRevision === 'string'),
+              error: await staleEditError(slideId, source, body.baseRevision),
             });
           }
           const edits = resolveEditorTargets(source, [
@@ -291,7 +297,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
               error: await staleEditError(
                 slideId,
                 source,
-                !body.dryRun && typeof body.baseRevision === 'string',
+                body.dryRun ? undefined : body.baseRevision,
               ),
             });
           }
@@ -311,7 +317,12 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
             : undefined;
           const undoToken =
             structureBase !== undefined && structureBase !== updated
-              ? journalStructure({ file, before: structureBase, after: updated })
+              ? journalStructure({
+                  file,
+                  before: structureBase,
+                  after: updated,
+                  instance: editorSlideInstance(ctx.slidesRoot, slideId),
+                })
               : undefined;
           return json(res, 200, { ok: true, changed, results, undoToken, ...delivery });
         });
@@ -332,7 +343,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
         return await withEditorLock(file, async () => {
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
-          if (source !== from) {
+          if (source !== from || step.instance !== editorSlideInstance(ctx.slidesRoot, slideId)) {
             return json(res, 409, { error: 'the slide changed since this step was made' });
           }
           const missing = await missingNewAsset(slideId, source, to);

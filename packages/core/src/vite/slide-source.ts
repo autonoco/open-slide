@@ -15,6 +15,12 @@ import { readSlideSource } from './routes/context.ts';
 const STAGING_PREFIX = '.open-slide-stage-';
 const INSTALL_JOURNAL = '.install.json';
 type InstallJournal = { slideId: string; pid: number; seedRevision: string };
+let lastPublicationOrder = 0;
+
+function nextPublicationOrder(): number {
+  lastPublicationOrder = Math.max(lastPublicationOrder + 1, Date.now() * 1000);
+  return lastPublicationOrder;
+}
 
 export function slideSource(compiledRoot: string, authoringRoot?: string) {
   const entry = (slideId: string) => resolveSlideEntry(authoringRoot ?? compiledRoot, slideId);
@@ -50,6 +56,11 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
       throw error;
     }
+  }
+
+  function retiredRevision(slideId: string) {
+    const instance = editorSlideInstance(retiredRoot, slideId);
+    return instance ? editorSourceRevision(slideId, instance) : undefined;
   }
 
   function removeRetired(slideId: string) {
@@ -91,8 +102,10 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     source: string,
   ): Promise<SlidePublicationResult> {
     if (!authoringRoot) return {};
-    if (await publishSaved(server, slideId, source)) return { published: true };
-    return { published: false, publicationRevision: revision(slideId, source) };
+    const published = await publishSaved(server, slideId, source);
+    const publicationOrder = nextPublicationOrder();
+    if (published) return { published: true, publicationOrder };
+    return { published: false, publicationOrder, publicationRevision: revision(slideId, source) };
   }
 
   async function recoverInstallations(logger: Logger) {
@@ -108,7 +121,7 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
         const staging = path.join(compiledRoot, stage.name);
         try {
           const journal = await readInstallJournal(staging);
-          if (!journal || processExists(journal.pid)) continue;
+          if (!journal || (journal.pid !== process.pid && processExists(journal.pid))) continue;
           const source = entry(journal.slideId);
           if (!source) continue;
           const seedFile = path.join(savedRoot, `${stage.name}.tmp`);
@@ -214,7 +227,7 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     revision,
     readPublished,
     retirePublished,
-    hasRetired,
+    retiredRevision,
     removeRetired,
     publish,
     publishSaved,

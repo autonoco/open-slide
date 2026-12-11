@@ -56,22 +56,26 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
     }
   }
 
+  async function importingCopy(scope: string, filename: string, file: string) {
+    if (!ctx.editorActionSourceRoot) return null;
+    const assetPath = scope === GLOBAL_SCOPE ? `@assets/${filename}` : `./assets/${filename}`;
+    for await (const { slideId, source } of sources(scope)) {
+      if (hasAssetImport(source, matchManagedAssetImport(ctx, slideId, assetPath, file))) {
+        return 'saved';
+      }
+    }
+    for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
+      if (hasAssetImport(source, matchManagedAssetImport(ctx, slideId, assetPath, file))) {
+        return 'served';
+      }
+    }
+    return null;
+  }
+
   async function removeAsset(scope: string, filename: string, file: string) {
-    if (ctx.editorActionSourceRoot) {
-      const assetPath = scope === GLOBAL_SCOPE ? `@assets/${filename}` : `./assets/${filename}`;
-      for await (const { slideId, source } of sources(scope)) {
-        if (hasAssetImport(source, matchManagedAssetImport(ctx, slideId, assetPath, file))) {
-          return { status: 409, body: { error: 'Asset is still imported by saved slide source.' } };
-        }
-      }
-      for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
-        if (hasAssetImport(source, matchManagedAssetImport(ctx, slideId, assetPath, file))) {
-          return {
-            status: 409,
-            body: { error: 'Revert the asset from the served slide before deleting it.' },
-          };
-        }
-      }
+    const usedBy = await importingCopy(scope, filename, file);
+    if (usedBy) {
+      return { status: 409, body: { error: `The asset is still imported by a ${usedBy} slide.` } };
     }
     try {
       await fs.unlink(file);
@@ -302,22 +306,31 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           );
           if (!dest) return json(res, 400, { error: 'invalid name' });
 
-          try {
-            await fs.access(dest);
-            return json(res, 409, { error: 'target exists' });
-          } catch {
-            // OK
-          }
-
-          try {
-            await fs.rename(file, dest);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-              return json(res, 404, { error: 'asset not found' });
+          const renameAsset = async () => {
+            try {
+              await fs.access(dest);
+              return json(res, 409, { error: 'target exists' });
+            } catch {
+              // OK
             }
-            throw err;
-          }
-          return json(res, 200, { ok: true, name: target });
+
+            const usedBy = await importingCopy(slideId, filename, file);
+            if (usedBy) {
+              return json(res, 409, { error: `The asset is still imported by a ${usedBy} slide.` });
+            }
+            try {
+              await fs.rename(file, dest);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+                return json(res, 404, { error: 'asset not found' });
+              }
+              throw err;
+            }
+            return json(res, 200, { ok: true, name: target });
+          };
+          return ctx.editorActionSourceRoot
+            ? await withSlideLifecycleLock(ctx.slidesRoot, renameAsset)
+            : await renameAsset();
         }
 
         if (method === 'DELETE') {
