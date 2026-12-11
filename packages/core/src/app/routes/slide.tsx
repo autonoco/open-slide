@@ -260,13 +260,16 @@ export function Slide() {
 
   const routedRef = useRef(slideId);
   routedRef.current = slideId;
-  const modulePages = useMemo(() => slide?.default ?? [], [slide]);
+  const moduleDeck = useMemo(
+    () => ({ pages: slide?.default ?? [], layout: slide?.__openSlideEditor?.layout }),
+    [slide],
+  );
   // Tagged with its deck: right after a route change the old deck's module is
   // still loaded under the new slideId.
-  const [deck, setDeck] = useState({ slideId, pages: modulePages });
+  const [deck, setDeck] = useState({ slideId, ...moduleDeck });
   useEffect(() => {
-    setDeck({ slideId: routedRef.current, pages: modulePages });
-  }, [modulePages]);
+    setDeck({ slideId: routedRef.current, ...moduleDeck });
+  }, [moduleDeck]);
   const pages = deck.pages;
   const pageCount = pages.length;
   const rawIndex = Number(searchParams.get('p') ?? '1') - 1;
@@ -334,19 +337,19 @@ export function Slide() {
   const changePages = useCallback(
     (plan: (order: number[]) => PagePlan | null) =>
       changeNotesPages(slideId, () => {
-        const { slideId: owner, pages: before } = deckRef.current;
-        if (routedRef.current !== slideId || owner !== slideId) return null;
+        const previous = deckRef.current;
+        const { pages: before, layout: visibleLayout } = previous;
+        if (routedRef.current !== slideId || previous.slideId !== slideId) return null;
         const at = indexRef.current;
         const next = plan(before.map((_, i) => i));
         if (!next) return null;
-        const visibleLayout = slide?.__openSlideEditor?.layout;
         const moved = next.order.map((i) => before[i] ?? PendingPage);
         const position = next.order.indexOf(at);
         const nextIndex = position < 0 ? Math.min(at, next.order.length - 1) : position;
         return {
           order: next.order,
           apply: async () => {
-            setDeck({ slideId, pages: moved });
+            setDeck({ ...previous, pages: moved });
             if (nextIndex !== at) showPage(nextIndex);
             const headers = new Headers(next.init.headers);
             if (visibleLayout) headers.set('x-open-slide-page-layout', visibleLayout);
@@ -361,18 +364,24 @@ export function Slide() {
               if (res.status >= 400 && res.status < 500) throw new PageChangeRejected(message);
               throw new Error(message);
             }
-            if (body.published === false && routedRef.current === slideId) {
-              offerSlidePublication(slideId, 'Page changes saved. Publication is pending.');
+            if (routedRef.current === slideId) {
+              if (body.published === false) {
+                offerSlidePublication(slideId, 'Page changes saved. Publication is pending.');
+              } else if (body.layout) {
+                setDeck((current) =>
+                  current.pages === moved ? { ...current, layout: body.layout } : current,
+                );
+              }
             }
             return body.layout;
           },
           revert: () => {
-            setDeck((current) => (current.pages === moved ? { slideId, pages: before } : current));
+            setDeck((current) => (current.pages === moved ? previous : current));
             if (nextIndex !== at && routedRef.current === slideId) showPage(at);
           },
         };
       }),
-    [slideId, showPage, slide],
+    [slideId, showPage],
   );
 
   const reorderPage = useCallback(

@@ -197,15 +197,41 @@ test('retrying publication leaves a pending formatting draft in the editor', asy
   const opacity = page.locator('aside[data-inspector-ui]').getByLabel('Opacity', { exact: true });
   await opacity.fill('65');
   await opacity.press('Enter');
+  await expect(headline).toHaveCSS('opacity', '0.65');
   await page.getByRole('button', { name: 'New page', exact: true }).click();
   await expect(page.getByText('Page changes saved. Publication is pending.')).toBeVisible();
-  await expect(headline).toHaveCSS('opacity', '0.65');
   await page.getByRole('button', { name: 'Retry publication' }).click();
   await expect(page.getByText('Slide published.', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
   await page.getByRole('button', { name: 'Go to page 1' }).click();
   await expect(headline).toHaveCSS('opacity', '0.65');
   expect(adds).toBe(1);
+});
+
+test('a page command uses the saved layout while Vite still shows the old module', async ({
+  page,
+}) => {
+  await page.route(/\/edit-target\/index\.tsx(?:\?|$)/, async (route) => {
+    const response = await route.fetch();
+    const code = await response.text();
+    await route.fulfill({
+      response,
+      body: `${code}\nexport const __openSlideEditor = { layout: 'original', revision: 'original' };\n`,
+    });
+  });
+  const layouts: Array<string | null> = [];
+  await page.route('**/__slides/edit-target/pages/*/add', async (route) => {
+    layouts.push(await route.request().headerValue('x-open-slide-page-layout'));
+    await route.fulfill({ json: { ok: true, layout: `saved-${layouts.length}` } });
+  });
+  await openSlide(page, 'edit-target');
+  const add = page.getByRole('button', { name: 'New page', exact: true });
+  for (const count of [2, 3]) {
+    await add.click();
+    await expect(page.getByRole('button', { name: `Go to page ${count}` })).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`[?&]p=${count}$`));
+  }
+  expect(layouts).toEqual(['original', 'saved-1']);
 });
 
 test('a fresh module clears the stale navigation warning without a page reload', async ({
