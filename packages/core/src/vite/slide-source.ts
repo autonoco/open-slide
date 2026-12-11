@@ -68,7 +68,7 @@ export function slideSource(
 
   function withCurrentSlide<T>(
     requestedId: string,
-    edit: (slideId: string, file: string) => Promise<T>,
+    edit: (slideId: string, file: string, instance: string) => Promise<T>,
     unavailable: (status: 404 | 409) => T,
   ): Promise<T> {
     // Capture the directory identity before waiting for an active deletion.
@@ -77,8 +77,9 @@ export function slideSource(
       const slideId = await publishedSlideId(requestedId);
       const file = slideId && entry(slideId);
       if (!slideId || !file) return unavailable(404);
-      if (editorSlideInstance(compiledRoot, slideId) !== instance) return unavailable(409);
-      return edit(slideId, file);
+      if (!instance || editorSlideInstance(compiledRoot, slideId) !== instance)
+        return unavailable(409);
+      return edit(slideId, file, instance);
     });
   }
 
@@ -217,38 +218,45 @@ export function slideSource(
     server: ViteDevServer,
     message: EditorActions,
     relay: EditorActionRelay,
+    instance: string,
   ): Promise<EditorSaveDelivery> {
     const { slideId } = message;
-    const instance = editorSlideInstance(compiledRoot, slideId);
-    return withRelayOrder(slideId, async () => {
-      if (
-        !instance ||
-        instance !== editorSlideInstance(compiledRoot, slideId) ||
-        (await hasRetired(slideId))
-      ) {
-        return {};
-      }
-      const receipt = await broadcastEditorActions(server, message, {
-        relay,
-        alreadyPublished: !authoringRoot,
-      });
-      if (receipt) return { editorActions: receipt };
-      return withCurrentSlide(
-        slideId,
-        (currentId, file) =>
-          withFileLock(file, async () => {
-            if (
-              editorSlideInstance(compiledRoot, currentId) !== instance ||
-              (await hasRetired(currentId))
-            ) {
-              return {};
+    return withRelayOrder<EditorSaveDelivery>(slideId, async () => {
+      try {
+        if (
+          instance !== editorSlideInstance(compiledRoot, slideId) ||
+          (await hasRetired(slideId))
+        ) {
+          return {};
+        }
+        const receipt = await broadcastEditorActions(server, message, {
+          relay,
+          alreadyPublished: !authoringRoot,
+        });
+        if (receipt) return { editorActions: receipt };
+        return await withCurrentSlide(
+          slideId,
+          (currentId, file, currentInstance) =>
+            withFileLock(file, async () => {
+              if (currentInstance !== instance || (await hasRetired(currentId))) return {};
+              // Another save may finish while delivery is pending. Publish the latest saved source.
+              const saved = await readSlideSource(file);
+              return saved === null ? {} : publishForResponse(server, currentId, saved);
+            }),
+          () => ({}),
+        );
+      } catch (error) {
+        server.config.logger.error(
+          `[open-slide] Saved slide ${slideId}, but could not verify the relay delivery target: ${String(error)}`,
+        );
+        return authoringRoot
+          ? {
+              published: false,
+              publicationRevision: message.revision,
+              publicationOrder: nextPublicationOrder(),
             }
-            // Another save may finish while delivery is pending. Publish the latest saved source.
-            const saved = await readSlideSource(file);
-            return saved === null ? {} : publishForResponse(server, currentId, saved);
-          }),
-        () => ({}),
-      );
+          : {};
+      }
     });
   }
 

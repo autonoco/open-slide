@@ -6,7 +6,7 @@ import type { EditorActionRelay, EditorSaveDelivery } from '../app/lib/editor-ac
 import { parseSource } from '../editing/babel-walk.ts';
 import { pageLayoutOfSource } from '../editing/slide-ops.ts';
 import { type EditorRequestAuthorizer, validateMutationRequest } from '../http/request-guard.ts';
-import { actionOrigin, broadcastEditorActions } from './editor-actions.ts';
+import { actionOrigin, broadcastEditorActions, editorSourceRevision } from './editor-actions.ts';
 import type { ResolvePublicEditorPath } from './editor-source-boundary.ts';
 import { withFileLock } from './file-lock.ts';
 import { hasRecentWrite, recordWrite } from './recent-writes.ts';
@@ -267,7 +267,7 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
 
           const result = await source.withCurrentSlide<SaveNotesResult | undefined>(
             requestedId,
-            async (slideId, file) => {
+            async (slideId, file, instance) => {
               const relay = opts.editorActionRelay;
               const alreadyPublished = !opts.editorActionSourceDir;
               const onWrite =
@@ -276,12 +276,14 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
                       const message = {
                         slideId,
                         editorClientId: actionOrigin(editorClientId),
-                        baseRevision: source.revision(slideId, before),
-                        revision: source.revision(slideId, after),
+                        baseRevision: editorSourceRevision(before, instance),
+                        revision: editorSourceRevision(after, instance),
                         actions: [],
                       };
                       if (relay && message.editorClientId) {
-                        return { delivery: source.relaySavedActions(server, message, relay) };
+                        return {
+                          delivery: source.relaySavedActions(server, message, relay, instance),
+                        };
                       }
                       if (!relay && alreadyPublished) {
                         const receipt = await broadcastEditorActions(server, message, {

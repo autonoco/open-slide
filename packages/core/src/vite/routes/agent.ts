@@ -100,6 +100,7 @@ async function renamePlaceholderDeck(
   closing: () => boolean,
   turn: TurnEnd,
 ): Promise<void> {
+  if (ctx.editorActionSourceRoot) return;
   const session = store.get(turn.sessionId);
   const slideId = session?.slideId;
   if (!session || !slideId || !UNTITLED_SLIDE_ID_RE.test(slideId)) return;

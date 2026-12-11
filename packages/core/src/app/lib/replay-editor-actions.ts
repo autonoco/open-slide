@@ -1,5 +1,4 @@
 import {
-  EDITOR_ACTION_ACCESS_PATH,
   EDITOR_ACTION_ACK_EVENT,
   EDITOR_ACTION_APPLIED_EVENT,
   EDITOR_ACTION_CLIENT_ATTR,
@@ -11,6 +10,7 @@ import {
   type EditorAction,
   type EditorActions,
 } from './editor-action-protocol';
+import { requestEditorRelayAccess } from './editor-relay-access';
 
 const TARGETS = `[${EDITOR_ACTION_TARGET_ATTR}][${EDITOR_ACTION_REVISION_ATTR}]`;
 const REPLAY_LIMIT = 32;
@@ -176,9 +176,9 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
 
   if (relayUrl) {
     if (import.meta.env.VITE_OPEN_SLIDE_EDITOR_ACTION_EDITOR_ONLY) {
-      void fetch(EDITOR_ACTION_ACCESS_PATH, { cache: 'no-store', signal: access.signal })
-        .then((response) => {
-          if (response.ok && !access.signal.aborted) connectRelay(relayUrl);
+      void requestEditorRelayAccess(access.signal)
+        .then((allowed) => {
+          if (allowed && !access.signal.aborted) connectRelay(relayUrl);
         })
         .catch(() => {});
     } else {

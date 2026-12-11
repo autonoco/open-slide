@@ -2391,6 +2391,38 @@ describe('lazy editor source and revisions', () => {
     }
   });
 
+  it('keeps a save acknowledged when the relay cannot check its retirement state', async () => {
+    const directory = path.join(root, 'compiled', '.open-slide-retired', slideId);
+    const stat = fs.stat;
+    let checks = 0;
+    const unreadable = vi.spyOn(fs, 'stat').mockImplementation(async (file, options) => {
+      if (file === directory && ++checks === 2) {
+        throw Object.assign(new Error('retirement state unavailable'), { code: 'EIO' });
+      }
+      return stat(file, options);
+    });
+    try {
+      const saved = await jsonRequest(
+        '/__notes',
+        { index: 0, text: 'Saved despite I/O error', editorClientId },
+        'PUT',
+      );
+      expect(saved.status).toBe(200);
+      const source = await readFile(authoring, 'utf8');
+      expect(source).toContain('Saved despite I/O error');
+      await expect(saved.json()).resolves.toMatchObject({
+        ok: true,
+        changed: true,
+        published: false,
+        publicationRevision: revisionOf(source),
+      });
+      expect(relay).not.toHaveBeenCalled();
+      expect(await readFile(compiled, 'utf8')).toBe(initial);
+    } finally {
+      unreadable.mockRestore();
+    }
+  });
+
   it('publishes split-source saves when neither the host relay nor Vite socket is connected', async () => {
     await stopVite();
     await startVite('authoring', { hostRelay: false });
