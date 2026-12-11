@@ -2,4 +2,4 @@
 "@open-slide/core": patch
 ---
 
-Keep buffered edits, publication retries, and cleanup tied to their original slide and recover interrupted creation.
+Keep page commands and publication retries tied to the intended slide and restore interrupted deletion controls after reload.

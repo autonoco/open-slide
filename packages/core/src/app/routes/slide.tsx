@@ -332,18 +332,20 @@ export function Slide() {
   const indexRef = useRef(index);
   indexRef.current = index;
 
-  // Notes can be mid-save when a page op is asked for, so the op is planned from
-  // the pages and position current once those writes settle, and dropped if the
-  // route has moved to another deck by then.
+  // Waiting for note writes must not let a page command retarget a changed layout.
   const changePages = useCallback(
-    (plan: (order: number[]) => PagePlan | null) =>
-      changeNotesPages(slideId, () => {
-        const previous = deckRef.current;
-        const { pages: before, layout: visibleLayout } = previous;
-        if (routedRef.current !== slideId || previous.slideId !== slideId) return null;
+    (plan: (order: number[]) => PagePlan | null) => {
+      const previous = deckRef.current;
+      const { pages: before, layout: visibleLayout } = previous;
+      const next = plan(before.map((_, i) => i));
+      if (!next || previous.slideId !== slideId) return Promise.resolve(false);
+      return changeNotesPages(slideId, () => {
+        const current = deckRef.current;
+        if (routedRef.current !== slideId) return null;
+        if (current.pages !== before || current.layout !== visibleLayout) {
+          throw new PageChangeRejected('The page layout changed. Try again on the current pages.');
+        }
         const at = indexRef.current;
-        const next = plan(before.map((_, i) => i));
-        if (!next) return null;
         const moved = next.order.map((i) => before[i] ?? PendingPage);
         const position = next.order.indexOf(at);
         const nextIndex = position < 0 ? Math.min(at, next.order.length - 1) : position;
@@ -382,7 +384,8 @@ export function Slide() {
             if (nextIndex !== at && routedRef.current === slideId) showPage(at);
           },
         };
-      }),
+      });
+    },
     [slideId, showPage],
   );
 

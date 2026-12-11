@@ -34,8 +34,8 @@ export function offerSlidePublication(
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ revision: publicationRevision }),
             });
-            if (!stillPending()) return;
             if (res.status === 404 || res.status === 409) {
+              if (!stillPending()) return;
               notices.set(slideId, { published: true, publicationOrder: result.publicationOrder });
               toast.warning(
                 'That saved revision has changed. Reopen the slide for the latest version.',
@@ -45,10 +45,15 @@ export function offerSlidePublication(
             }
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const body = (await res.json().catch(() => ({}))) as SlidePublicationResult;
-            if (!stillPending()) return;
+            const publicationOrder = body.publicationOrder;
+            if (publicationOrder === undefined) {
+              if (!stillPending()) return;
+            } else if (publicationOrder <= (notices.get(slideId)?.publicationOrder ?? 0)) {
+              return;
+            }
             notices.set(slideId, {
               published: true,
-              publicationOrder: body.publicationOrder ?? result.publicationOrder,
+              publicationOrder: publicationOrder ?? result.publicationOrder,
             });
             toast.success('Slide published.', { id, duration: 4000 });
           } catch {

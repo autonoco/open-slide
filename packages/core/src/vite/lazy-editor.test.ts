@@ -1061,6 +1061,38 @@ describe('lazy editor source and revisions', () => {
     }
   });
 
+  it('advances the page revision when duplicate and delete restore identical page references', async () => {
+    const repeated = [
+      "import ImportedPage from './imported';",
+      "export const notes = ['First', 'Second'];",
+      'export default [ImportedPage, ImportedPage];',
+    ].join('\n');
+    await writeFile(compiled, repeated);
+    await writeFile(authoring, repeated);
+    const original = pageRevisionOf(repeated);
+    const duplicate = await jsonRequest(
+      '/__slides/example/pages/0/duplicate',
+      {},
+      'POST',
+      original,
+    );
+    expect(duplicate.ok).toBe(true);
+    const next = (await duplicate.json()).pageRevision;
+    expect(next).not.toBe(original);
+    const remove = await jsonRequest('/__slides/example/pages/2', {}, 'DELETE', next);
+    expect(remove.ok).toBe(true);
+    const final = (await remove.json()).pageRevision;
+    expect(final).not.toBe(original);
+    expect(final).not.toBe(next);
+    const saved = await readFile(authoring, 'utf8');
+    expect(saved).toMatch(/export default \[ImportedPage, ImportedPage\]/);
+    expect(saved).toMatch(/'First'[^']+'First'/);
+    expect((await jsonRequest('/__slides/example/pages/1', {}, 'DELETE', original)).status).toBe(
+      409,
+    );
+    expect(await readFile(authoring, 'utf8')).toBe(saved);
+  });
+
   it('requires a page layout but keeps it valid across single-root notes saves', async () => {
     await stopVite();
     await startVite();
@@ -1127,6 +1159,35 @@ describe('lazy editor source and revisions', () => {
     });
     expect(stale.status).toBe(409);
     expect(await readFile(authoring, 'utf8')).toBe(initial);
+  });
+
+  it('still returns a revision conflict when the served copy cannot be read', async () => {
+    const old = revisionOf(initial);
+    const saved = initial.replace('Hello', 'Saved change');
+    await writeFile(authoring, saved);
+    const read = fs.readFile;
+    const spy = vi.spyOn(fs, 'readFile').mockImplementation(async (file, options) => {
+      if (file === compiled)
+        throw Object.assign(new Error('compiled copy inaccessible'), { code: 'EACCES' });
+      return read(file, options);
+    });
+    try {
+      const edit = { line: 3, column: 4, ops: [{ kind: 'set-text', value: 'Stale edit' }] };
+      for (const result of await Promise.all([
+        jsonRequest('/__edit', { ...edit, baseRevision: old }),
+        jsonRequest('/__edit/batch', { edits: [edit], baseRevision: old }),
+        jsonRequest('/__comments/add', { line: 3, text: 'Stale comment', baseRevision: old }),
+      ])) {
+        expect(result.status).toBe(409);
+        await expect(result.json()).resolves.toMatchObject({
+          error: expect.stringContaining('could not be published'),
+        });
+      }
+      expect(await readFile(authoring, 'utf8')).toBe(saved);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await readFile(compiled, 'utf8')).toBe(initial);
   });
 
   it('leaves the replacement source unpublished when an old tab submits changes', async () => {
@@ -1263,6 +1324,10 @@ describe('lazy editor source and revisions', () => {
     } finally {
       spy.mockRestore();
     }
+    const list = await fetch(new URL('/__slides/retirements', origin));
+    await expect(list.json()).resolves.toEqual({
+      retirements: [{ slideId, kind: 'cleanup', retirementRevision: cleanupRevision }],
+    });
     expect(
       (await jsonRequest(`/__slides/example/retired?revision=${cleanupRevision}`, {}, 'DELETE')).ok,
     ).toBe(true);
@@ -1301,12 +1366,36 @@ describe('lazy editor source and revisions', () => {
     expect((await cleanup(previousRevision)).ok).toBe(true);
     await writeFixture('compiled');
     await writeFixture('authoring');
-    await fs.rename(path.dirname(compiled), retired);
-    await rm(path.dirname(authoring), { recursive: true });
     const manifestPath = foldersManifestPath(path.join(root, 'compiled'));
     await writeManifest(manifestPath, {
       folders: [{ id: 'folder-a', name: 'Folder A', icon: { type: 'color', value: 'blue' } }],
       assignments: { [slideId]: 'folder-a' },
+    });
+    const write = fs.writeFile;
+    const manifestWrite = vi
+      .spyOn(fs, 'writeFile')
+      .mockImplementation(async (file, data, options) => {
+        if (file === manifestPath)
+          throw Object.assign(new Error('manifest is read-only'), { code: 'EACCES' });
+        await write(file, data, options);
+      });
+    try {
+      const retiredResponse = await jsonRequest('/__slides/example', {}, 'DELETE');
+      expect(retiredResponse.status).toBe(503);
+      await expect(retiredResponse.json()).resolves.toMatchObject({
+        retirementPending: true,
+        retirementRevision: retiredRevision(),
+      });
+      await expect(fs.stat(path.dirname(compiled))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fs.stat(path.dirname(authoring))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      manifestWrite.mockRestore();
+    }
+    await stopVite();
+    await startVite('authoring');
+    const recovery = await fetch(new URL('/__slides/retirements', origin));
+    await expect(recovery.json()).resolves.toEqual({
+      retirements: [{ slideId, kind: 'deletion', retirementRevision: retiredRevision() }],
     });
     const currentRevision = retiredRevision();
     expect(currentRevision).not.toBe(previousRevision);

@@ -348,6 +348,96 @@ test('a page command uses the saved layout while Vite still shows the old module
   expect(layouts).toEqual(['original', 'saved-1']);
 });
 
+test('a page action stops if the visible layout changes while notes settle', async ({ page }) => {
+  await page.route('**/@id/__x00__virtual:open-slide/slides', async (route) => {
+    const response = await route.fetch();
+    const code = (await response.text()).replace(
+      'export async function loadSlide(id)',
+      'async function originalLoadSlide(id)',
+    );
+    await route.fulfill({
+      response,
+      body: `${code}
+        let reordered = false;
+        const OtherPage = () => null;
+        window.addEventListener('open-slide:bundled-slide-changed', () => { reordered = true });
+        export async function loadSlide(id) {
+          const slide = await originalLoadSlide(id);
+          if (id !== 'edit-target') return slide;
+          const page = slide.default[0];
+          const pages = reordered ? [OtherPage, page] : [page, OtherPage];
+          const layout = reordered ? 'reordered-layout' : 'original-layout';
+          return { ...slide, default: pages, __openSlideEditor: { layout, revision: layout } };
+        }
+      `,
+    });
+  });
+  await openSlide(page, 'edit-target');
+  const headline = editorCanvas(page).getByText('Editable headline', { exact: true });
+  await expect(headline).toBeVisible();
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(/\/__notes\?slideId=edit-target$/, async (route) => {
+    await wait;
+    await route.fulfill({ json: { layout: 'notes' } });
+  });
+  let writes = 0;
+  await page.route('**/__slides/edit-target/pages/*/add', (route) => {
+    writes++;
+    return route.fulfill({ json: { ok: true } });
+  });
+  const notesRead = page.waitForRequest((req) =>
+    req.url().endsWith('/__notes?slideId=edit-target'),
+  );
+  await page.getByRole('button', { name: 'New page', exact: true }).click();
+  await notesRead;
+  try {
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent('open-slide:bundled-slide-changed', {
+          detail: { slideIds: ['edit-target'] },
+        }),
+      );
+    });
+    await expect(headline).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(
+    page.getByText(/The page layout changed\. Try again on the current pages/),
+  ).toBeVisible();
+  expect(writes).toBe(0);
+});
+
+test('a retired slide cleanup can be retried after reloading the editor', async ({ page }) => {
+  const revision = 'b'.repeat(64);
+  let cleaned = false;
+  await page.route('**/__slides/retirements', (route) =>
+    route.fulfill({
+      json: {
+        retirements: cleaned
+          ? []
+          : [{ slideId: 'retired-example', kind: 'cleanup', retirementRevision: revision }],
+      },
+    }),
+  );
+  await page.route(`**/__slides/retired-example/retired?revision=${revision}`, (route) => {
+    expect(route.request().method()).toBe('DELETE');
+    cleaned = true;
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.goto('/');
+  const cleanup = page.getByRole('button', { name: 'Retry cleanup', exact: true });
+  await expect(cleanup).toBeVisible();
+  await page.reload();
+  await expect(cleanup).toBeVisible();
+  await cleanup.click();
+  await expect(cleanup).toHaveCount(0);
+  expect(cleaned).toBe(true);
+});
+
 test('a fresh module clears the stale navigation warning without a page reload', async ({
   page,
 }) => {

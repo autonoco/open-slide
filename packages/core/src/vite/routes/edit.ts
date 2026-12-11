@@ -73,6 +73,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     revision: sourceRevision,
     publishSaved,
     publishForResponse,
+    staleChangeMessage,
   } = slideSource(ctx.slidesRoot, sourceRoot);
   const withEditorLock = <T>(file: string, action: () => Promise<T>) => {
     const edit = () => withFileLock(file, action);
@@ -151,19 +152,6 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     return revision !== sourceRevision(slideId, source);
   }
 
-  async function staleEditError(slideId: string, source: string, visibleRevision?: string) {
-    if (visibleRevision) {
-      const served = await readPublished(slideId);
-      if (served === null || visibleRevision !== sourceRevision(slideId, served)) {
-        return 'The slide changed. Reopen it before saving.';
-      }
-      if (!(await publishSaved(server, slideId, source))) {
-        return 'The slide changed, and its saved version could not be published. Retry after publication is restored.';
-      }
-    }
-    return 'The slide changed. Wait for the updated slide before saving.';
-  }
-
   server.middlewares.use('/__edit', async (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://local');
     const method = req.method ?? 'GET';
@@ -187,7 +175,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
 
           if (staleSource(slideId, source, body.baseRevision)) {
             return json(res, 409, {
-              error: await staleEditError(slideId, source, body.baseRevision),
+              error: await staleChangeMessage(server, slideId, source, body.baseRevision),
             });
           }
           const edits = resolveEditorTargets(source, [
@@ -294,7 +282,8 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           if (source === null) return json(res, 404, { error: 'slide not found' });
           if (staleSource(slideId, source, body.baseRevision)) {
             return json(res, 409, {
-              error: await staleEditError(
+              error: await staleChangeMessage(
+                server,
                 slideId,
                 source,
                 body.dryRun ? undefined : body.baseRevision,

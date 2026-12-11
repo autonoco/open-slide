@@ -83,78 +83,103 @@ async function duplicateSlideReq(slideId: string, newId?: string): Promise<strin
   return body.slideId;
 }
 
-const RETIREMENT_STORAGE_PREFIX = 'open-slide-retirement:';
+type Retirement = {
+  slideId: string;
+  retirementRevision: string;
+  kind: 'cleanup' | 'deletion';
+};
+
+function retirementNoticeId(slideId: string, revision: string) {
+  return `retirement:${slideId}:${revision}`;
+}
+
+async function showPendingRetirements() {
+  try {
+    const retirements = await requestJson<{ retirements: Retirement[] }>(
+      'GET',
+      '/__slides/retirements',
+    );
+    for (const retirement of retirements.retirements) showRetirementNotice(retirement);
+  } catch {
+    // A dev server from before split-source editing has no retirement endpoint.
+  }
+}
 
 async function deleteSlideReq(slideId: string, retirementRevision?: string) {
-  const key = `${RETIREMENT_STORAGE_PREFIX}${slideId}`;
   const path = `/__slides/${encodeURIComponent(slideId)}`;
   const target = retirementRevision
     ? `${path}?retirement=${encodeURIComponent(retirementRevision)}`
     : path;
-  const res = await fetch(target, { method: 'DELETE' });
-  const result = (await res.json()) as {
-    error?: string;
-    retirementPending?: boolean;
-    cleanupPending?: boolean;
-    retirementRevision?: string;
-  };
-  if (res.status === 503 && result.retirementPending && result.retirementRevision) {
-    sessionStorage.setItem(key, result.retirementRevision);
-    offerPendingRetirement(slideId, result.retirementRevision);
-    return;
-  }
-  if (
-    (res.ok || (retirementRevision && res.status === 409)) &&
-    (!retirementRevision || sessionStorage.getItem(key) === retirementRevision)
-  ) {
-    sessionStorage.removeItem(key);
-  }
-  if (!res.ok) throw new Error(result.error ?? `DELETE ${path} ${res.status}`);
-  if (result.cleanupPending && result.retirementRevision) {
-    offerRetiredCleanup(slideId, result.retirementRevision);
+  try {
+    const res = await fetch(target, { method: 'DELETE' });
+    const result = (await res.json()) as {
+      error?: string;
+      retirementPending?: boolean;
+      cleanupPending?: boolean;
+      retirementRevision?: string;
+    };
+    if (res.status === 503 && result.retirementPending && result.retirementRevision) {
+      showRetirementNotice({
+        slideId,
+        kind: 'deletion',
+        retirementRevision: result.retirementRevision,
+      });
+      return;
+    }
+    if (retirementRevision && (res.ok || res.status === 409)) {
+      toast.dismiss(retirementNoticeId(slideId, retirementRevision));
+    }
+    if (!res.ok) throw new Error(result.error ?? `DELETE ${path} ${res.status}`);
+    if (result.cleanupPending && result.retirementRevision) {
+      showRetirementNotice({
+        slideId,
+        kind: 'cleanup',
+        retirementRevision: result.retirementRevision,
+      });
+    }
+  } catch (error) {
+    await showPendingRetirements();
+    throw error;
   }
 }
 
-function offerPendingRetirement(slideId: string, retirementRevision: string) {
-  const key = `${RETIREMENT_STORAGE_PREFIX}${slideId}`;
-  toast.warning('Slide taken offline. Its saved files are still on disk.', {
-    id: key,
-    duration: Infinity,
-    action: {
-      label: 'Retry deletion',
-      onClick: async () => {
-        try {
-          await deleteSlideReq(slideId, retirementRevision);
-        } catch (error) {
-          toast.error(String((error as Error).message));
-          const pending = sessionStorage.getItem(key);
-          if (pending) offerPendingRetirement(slideId, pending);
-        }
-      },
-    },
-  });
-}
-
-function offerRetiredCleanup(slideId: string, retirementRevision: string) {
-  toast.warning('Slide deleted. Its retired files are still on disk.', {
-    duration: Infinity,
-    action: {
-      label: 'Retry cleanup',
-      onClick: async () => {
-        try {
-          const path = `/__slides/${encodeURIComponent(slideId)}/retired?revision=${encodeURIComponent(retirementRevision)}`;
-          const response = await fetch(path, { method: 'DELETE' });
-          if (response.status === 404 || response.status === 409) {
-            toast.warning('The retired slide has changed. This cleanup request has expired.');
-            return;
+function showRetirementNotice(retirement: Retirement) {
+  const { slideId, retirementRevision, kind } = retirement;
+  const id = retirementNoticeId(slideId, retirementRevision);
+  const cleaning = kind === 'cleanup';
+  toast.warning(
+    cleaning
+      ? 'Slide deleted. Its retired files are still on disk.'
+      : 'Slide taken offline. Finish deletion to release its files and folder assignment.',
+    {
+      id,
+      duration: Infinity,
+      action: {
+        label: cleaning ? 'Retry cleanup' : 'Retry deletion',
+        onClick: async () => {
+          try {
+            if (!cleaning) {
+              await deleteSlideReq(slideId, retirementRevision);
+              return;
+            }
+            const path = `/__slides/${encodeURIComponent(slideId)}/retired?revision=${encodeURIComponent(retirementRevision)}`;
+            const res = await fetch(path, { method: 'DELETE' });
+            if (res.ok) {
+              toast.dismiss(id);
+            } else if (res.status === 409 || res.status === 404) {
+              toast.dismiss(id);
+              await showPendingRetirements();
+            } else {
+              throw new Error(`Cleanup failed (HTTP ${res.status}).`);
+            }
+          } catch (error) {
+            toast.error(String((error as Error).message));
+            await showPendingRetirements();
           }
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        } catch {
-          offerRetiredCleanup(slideId, retirementRevision);
-        }
+        },
       },
     },
-  });
+  );
 }
 
 async function postFolder(name: string, icon: FolderIcon): Promise<Folder> {
@@ -220,15 +245,7 @@ export function useFolders(): UseFoldersResult {
   }, []);
 
   useEffect(() => {
-    if (!import.meta.env.DEV) return;
-    for (let i = 0; i < sessionStorage.length; i++) {
-      const key = sessionStorage.key(i);
-      if (!key?.startsWith(RETIREMENT_STORAGE_PREFIX)) continue;
-      const retirementRevision = sessionStorage.getItem(key);
-      if (retirementRevision && /^[a-f0-9]{64}$/.test(retirementRevision)) {
-        offerPendingRetirement(key.slice(RETIREMENT_STORAGE_PREFIX.length), retirementRevision);
-      }
-    }
+    if (import.meta.env.DEV) void showPendingRetirements();
   }, []);
 
   useEffect(() => {

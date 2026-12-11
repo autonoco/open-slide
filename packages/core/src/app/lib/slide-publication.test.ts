@@ -44,6 +44,31 @@ describe('slide publication notices', () => {
     expect(toast.warning.mock.lastCall?.[0]).toBe('Latest save');
   });
 
+  it('accepts a retry success that follows a newer failure on the server', async () => {
+    let confirm!: (res: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      confirm = resolve;
+    });
+    vi.stubGlobal('fetch', vi.fn().mockReturnValue(pending));
+    const id = 'retry-success';
+    offerSlidePublication(id, 'First failure', {
+      published: false,
+      publicationRevision: 'same',
+      publicationOrder: 1,
+    });
+    const action = toast.warning.mock.lastCall?.[1].action;
+    expect(action).toBeDefined();
+    const completion = action?.onClick();
+    offerSlidePublication(id, 'Second failure', {
+      published: false,
+      publicationRevision: 'same',
+      publicationOrder: 2,
+    });
+    confirm(Response.json({ published: true, publicationOrder: 3 }));
+    await completion;
+    expect(toast.success).toHaveBeenCalledOnce();
+  });
+
   it('keeps the current retry when an older retry fails later', async () => {
     let fail!: (reason: Error) => void;
     const pending = new Promise<Response>((_, reject) => {

@@ -63,6 +63,18 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     return instance ? editorSourceRevision(slideId, instance) : undefined;
   }
 
+  async function listRetirements() {
+    const entries = await fs.readdir(retiredRoot, { withFileTypes: true }).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    });
+    return entries.flatMap((entry) => {
+      if (!entry.isDirectory() || !SLIDE_ID_RE.test(entry.name)) return [];
+      const retirementRevision = retiredRevision(entry.name);
+      return retirementRevision ? [{ slideId: entry.name, retirementRevision }] : [];
+    });
+  }
+
   function removeRetired(slideId: string) {
     return fs.rm(path.join(retiredRoot, slideId), { recursive: true, force: true });
   }
@@ -93,6 +105,30 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
         `[open-slide] Saved slide ${slideId}, but could not refresh Vite's copy: ${String(error)}`,
       );
       return false;
+    }
+  }
+
+  async function staleChangeMessage(
+    server: ViteDevServer,
+    slideId: string,
+    source: string,
+    visibleRevision: string | undefined,
+  ): Promise<string> {
+    const stale = 'The slide changed. Wait for the updated slide before saving.';
+    if (!visibleRevision) return stale;
+    const failed =
+      'The slide changed, and its saved version could not be published. Retry when publication is restored.';
+    try {
+      const served = await readPublished(slideId);
+      if (served === null || revision(slideId, served) !== visibleRevision) {
+        return 'The slide changed. Reopen it before saving.';
+      }
+      return (await publishSaved(server, slideId, source)) ? stale : failed;
+    } catch (error) {
+      server.config.logger.warn(
+        `[open-slide] Could not check the served revision of ${slideId}: ${String(error)}`,
+      );
+      return failed;
     }
   }
 
@@ -228,10 +264,12 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     readPublished,
     retirePublished,
     retiredRevision,
+    listRetirements,
     removeRetired,
     publish,
     publishSaved,
     publishForResponse,
+    staleChangeMessage,
     recoverInstallations,
     publication,
   };

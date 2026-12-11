@@ -78,6 +78,16 @@ function alignPageExports(
   return { source: next };
 }
 
+async function pathExists(file: string): Promise<boolean> {
+  try {
+    await fs.lstat(file);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
 export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): void {
   const source = slideSource(ctx.slidesRoot, ctx.editorActionSourceRoot);
   const publish = (slideId: string) => (content: string) =>
@@ -213,7 +223,8 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
               const updated = isAdd
                 ? addPageInSource(source, pageIndex)
                 : duplicatePageInSource(source, pageIndex);
-              if (updated !== null) return { ok: true, source: updated };
+              if (updated !== null)
+                return { ok: true, source: markPageOrder(updated, randomUUID()) };
               return {
                 ok: false,
                 status: 422,
@@ -239,7 +250,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
                 error: `could not delete page — \`${aligned.invalid}\` export has an unexpected shape`,
               };
             }
-            return { ok: true, source: aligned.source };
+            return { ok: true, source: markPageOrder(aligned.source, randomUUID()) };
           },
           publish(slideId),
           currentPageLayout(slideId, req.headers['x-open-slide-page-layout']),
@@ -328,6 +339,35 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         );
       }
 
+      if (url.pathname === '/retirements' && method === 'GET') {
+        const requestCheck = validateMutationRequest(req);
+        if (!requestCheck.ok) return json(res, requestCheck.status, { error: requestCheck.error });
+        if (!publication) return json(res, 200, { retirements: [] });
+        return await lifecycle(async () => {
+          const pending = await source.listRetirements();
+          if (pending.length === 0) return json(res, 200, { retirements: [] });
+          const manifest = await readManifest(ctx.manifestPath).catch((error) => {
+            server.config.logger.warn(
+              `[open-slide] Could not read folder assignments for pending retirements: ${String(error)}`,
+            );
+            return null;
+          });
+          const retirements = [];
+          for (const item of pending) {
+            const entry = source.entry(item.slideId);
+            const live = path.join(ctx.slidesRoot, item.slideId);
+            if (!entry || (await pathExists(path.join(live, 'index.tsx')))) continue;
+            const deletionPending =
+              !manifest ||
+              Object.hasOwn(manifest.assignments, item.slideId) ||
+              (await pathExists(path.dirname(entry))) ||
+              (await pathExists(live));
+            retirements.push({ ...item, kind: deletionPending ? 'deletion' : 'cleanup' });
+          }
+          return json(res, 200, { retirements });
+        });
+      }
+
       const retiredMatch = url.pathname.match(/^\/([a-z0-9_-]+)\/retired$/i);
       if (retiredMatch && method === 'DELETE' && publication) {
         const requestCheck = validateMutationRequest(req);
@@ -344,15 +384,13 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             if (source.retiredRevision(slideId) !== revision) {
               return json(res, 409, { error: 'The retired slide has changed.' });
             }
-            for (const dir of [path.dirname(entry), path.join(ctx.slidesRoot, slideId)]) {
-              try {
-                await fs.lstat(dir);
-                return json(res, 409, {
-                  error: 'Finish deleting the slide before cleaning up its files.',
-                });
-              } catch (error) {
-                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-              }
+            if (
+              (await pathExists(path.dirname(entry))) ||
+              (await pathExists(path.join(ctx.slidesRoot, slideId)))
+            ) {
+              return json(res, 409, {
+                error: 'Finish deleting the slide before cleaning up its files.',
+              });
             }
             const manifest = await readManifest(ctx.manifestPath);
             if (Object.hasOwn(manifest.assignments, slideId)) {
@@ -424,12 +462,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             if (publication && ctx.editorActionSourceRoot) {
               const retryRevision = url.searchParams.get('retirement');
               if (retryRevision !== null) {
-                const live = await fs
-                  .lstat(path.join(ctx.slidesRoot, slideId, 'index.tsx'))
-                  .catch((error) => {
-                    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-                    throw error;
-                  });
+                const live = await pathExists(path.join(ctx.slidesRoot, slideId, 'index.tsx'));
                 if (live || source.retiredRevision(slideId) !== retryRevision) {
                   return json(res, 409, { error: 'This slide has no pending deletion.' });
                 }
@@ -447,9 +480,21 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             } else if (!(await rmSlideDir(ctx.slidesRoot, slideId))) {
               return json(res, 404, { error: 'slide not found' });
             }
-            const manifest = await readManifest(ctx.manifestPath);
-            delete manifest.assignments[slideId];
-            await writeManifest(ctx.manifestPath, manifest);
+            try {
+              const manifest = await readManifest(ctx.manifestPath);
+              delete manifest.assignments[slideId];
+              await writeManifest(ctx.manifestPath, manifest);
+            } catch (error) {
+              if (!retirementRevision) throw error;
+              server.config.logger.error(
+                `[open-slide] Could not clear the folder assignment for ${slideId}: ${String(error)}`,
+              );
+              return json(res, 503, {
+                error: 'The slide is offline. Retry deletion to clear its folder assignment.',
+                retirementPending: true,
+                retirementRevision,
+              });
+            }
             if (publication) {
               try {
                 await source.removeRetired(slideId);
