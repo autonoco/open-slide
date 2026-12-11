@@ -107,9 +107,10 @@ interface SharePanelProps {
 }
 
 const ACCESS_ICON: Record<GeneralAccess, ReactNode> = {
-  restricted: <Lock />,
-  workspace: <Building2 />,
-  public: <Globe />,
+  // The avatar does not size icons; 14px matches the icons in Button.
+  restricted: <Lock className="size-3.5" />,
+  workspace: <Building2 className="size-3.5" />,
+  public: <Globe className="size-3.5" />,
 };
 
 export function SharePanel({
