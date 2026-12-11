@@ -133,6 +133,8 @@ export const zhCN: Locale = {
     shareGuestFailed: '无法设置登录',
     shareCopyGuestLink: '复制其链接',
     shareRemoveGuest: '移除访问权限',
+    shareOlderLinkLive: '之前的通用链接仍然有效。',
+    shareRemoveOlderLink: '移除',
     shareEmbed: '嵌入',
     toastGuestLinkCopied: '链接已复制。请发送给 {email}。',
     exportAsHtml: '导出为 HTML',

@@ -1,5 +1,5 @@
 import { AppWindow, Building2, Code, Copy, Globe, Link2, Lock, X } from 'lucide-react';
-import { type FormEvent, type ReactNode, useCallback, useEffect, useState } from 'react';
+import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Button, buttonVariants } from '@/components/ui/button';
 import {
@@ -33,10 +33,11 @@ import {
   type GeneralAccess,
   generalAccess,
   generalShare,
-  guestRows,
+  guestLinks,
   isEmail,
   listShares,
   revokeShare,
+  revokeShares,
   type ShareGuest,
   sharesReplacedBy,
 } from '@/lib/document-shares';
@@ -45,34 +46,58 @@ import { format, useLocale } from '@/lib/use-locale';
 export type DocumentSharesState =
   | { status: 'unavailable' }
   | { status: 'loading' }
-  | { status: 'ready'; shares: DocumentShare[] };
+  /** `refreshError`: the last list failed after one succeeded; `shares` may be out of date. */
+  | { status: 'ready'; shares: DocumentShare[]; refreshError: string | null };
 
 /**
  * The deck's live links, when the host offers sharing to this viewer. `unavailable` is every other
  * case (no host routes, a share viewer, signed out): the toolbar then keeps its copy menu.
+ *
+ * The slide route stays mounted across decks, so every answer is kept with the deck it was asked
+ * for and shown only while that deck is open, and an answer a newer list has overtaken is dropped.
  */
 export function useDocumentShares(documentId: string) {
-  const [state, setState] = useState<DocumentSharesState>(
-    canShareDocuments ? { status: 'loading' } : { status: 'unavailable' },
+  const [stored, setStored] = useState<{ documentId: string; state: DocumentSharesState } | null>(
+    null,
   );
+  const openDocument = useRef(documentId);
+  openDocument.current = documentId;
+  const latest = useRef(0);
   const refresh = useCallback(async () => {
-    if (!canShareDocuments) return;
+    if (!canShareDocuments || openDocument.current !== documentId) return;
+    const request = ++latest.current;
+    const current = () => request === latest.current && openDocument.current === documentId;
     try {
       const shares = await listShares(documentId);
-      setState({ status: 'ready', shares });
-    } catch {
-      setState({ status: 'unavailable' });
+      if (current())
+        setStored({ documentId, state: { status: 'ready', shares, refreshError: null } });
+    } catch (err) {
+      if (!current()) return;
+      // Once the panel has shown this deck's links, a failed list keeps them and says so, so the
+      // member can see what may have changed and try again; only a first failure hides the panel.
+      setStored((before) =>
+        before?.documentId === documentId && before.state.status === 'ready'
+          ? { documentId, state: { ...before.state, refreshError: (err as Error).message } }
+          : { documentId, state: { status: 'unavailable' } },
+      );
     }
   }, [documentId]);
   useEffect(() => {
     void refresh();
   }, [refresh]);
+  const state: DocumentSharesState = !canShareDocuments
+    ? { status: 'unavailable' }
+    : stored?.documentId === documentId
+      ? stored.state
+      : { status: 'loading' };
   return { state, refresh };
 }
 
 interface SharePanelProps {
   documentId: string;
   shares: DocumentShare[] | null;
+  /** The last refresh failed; `shares` may be out of date, so changes wait for a good list. */
+  refreshError: string | null;
   refresh: () => Promise<void>;
   trigger: ReactNode;
   triggerLabel: string;
@@ -90,6 +115,7 @@ const ACCESS_ICON: Record<GeneralAccess, ReactNode> = {
 export function SharePanel({
   documentId,
   shares,
+  refreshError,
   refresh,
   trigger,
   triggerLabel,
@@ -103,7 +129,10 @@ export function SharePanel({
   const [error, setError] = useState<string | null>(null);
   const access = generalAccess(shares ?? []);
   const link = generalShare(shares ?? []);
-  const guests = guestRows(shares ?? []);
+  const guests = guestLinks(shares ?? []);
+  // General links a change of access was meant to take back but did not (a revoke failed).
+  const leftovers = sharesReplacedBy(shares ?? [], access);
+  const editable = !!shares && !refreshError && !busy;
 
   const run = async (work: () => Promise<void>) => {
     setBusy(true);
@@ -136,7 +165,8 @@ export function SharePanel({
     if (next === access || !shares) return;
     void run(async () => {
       if (next !== 'restricted') await createShare(documentId, next);
-      for (const share of sharesReplacedBy(shares, next)) await revokeShare(share.id);
+      // Take back what is live now, not what the panel last saw, and try every one.
+      await revokeShares(sharesReplacedBy(await listShares(documentId), next));
     });
   };
 
@@ -183,9 +213,9 @@ export function SharePanel({
             }}
             placeholder={t.slide.shareEmailPlaceholder}
             aria-label={t.slide.shareEmailPlaceholder}
-            disabled={busy || !shares}
+            disabled={!editable}
           />
-          <Button type="submit" variant="outline" disabled={busy || !shares}>
+          <Button type="submit" variant="outline" disabled={!editable}>
             {t.slide.shareAdd}
           </Button>
         </form>
@@ -194,18 +224,34 @@ export function SharePanel({
             {error}
           </p>
         )}
+        {refreshError && (
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <p role="alert" className="text-[12px] text-destructive">
+              {refreshError}
+            </p>
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => void refresh()}>
+              {t.common.tryAgain}
+            </Button>
+          </div>
+        )}
 
         {guests.length > 0 && (
           <ul className="mt-2 flex flex-col">
-            {guests.map(({ share, guest }) => (
-              <li key={`${share.id}:${guest.email}`} className="flex items-center gap-2 py-1.5">
+            {guests.map((share) => (
+              <li key={share.id} className="flex items-start gap-2 py-1.5">
                 <Avatar size="sm">
-                  <AvatarFallback>{guest.email.slice(0, 1).toUpperCase()}</AvatarFallback>
+                  <AvatarFallback>
+                    {share.guests[0]?.email.slice(0, 1).toUpperCase()}
+                  </AvatarFallback>
                 </Avatar>
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-[13px]">{guest.email}</div>
-                  <div className="text-[12px] text-muted-foreground">{guestStatus(guest)}</div>
-                </div>
+                <ul className="min-w-0 flex-1">
+                  {share.guests.map((guest) => (
+                    <li key={guest.email}>
+                      <div className="truncate text-[13px]">{guest.email}</div>
+                      <div className="text-[12px] text-muted-foreground">{guestStatus(guest)}</div>
+                    </li>
+                  ))}
+                </ul>
                 <Button
                   variant="ghost"
                   size="icon-xs"
@@ -214,18 +260,21 @@ export function SharePanel({
                   onClick={() =>
                     void copy(
                       share.url,
-                      format(t.slide.toastGuestLinkCopied, { email: guest.email }),
+                      format(t.slide.toastGuestLinkCopied, {
+                        email: share.guests.map((guest) => guest.email).join(', '),
+                      }),
                     )
                   }
                 >
                   <Copy />
                 </Button>
+                {/* Removes this link, so every guest on it loses access. */}
                 <Button
                   variant="ghost"
                   size="icon-xs"
                   aria-label={t.slide.shareRemoveGuest}
                   title={t.slide.shareRemoveGuest}
-                  disabled={busy}
+                  disabled={!editable}
                   onClick={() => void run(() => revokeShare(share.id))}
                 >
                   <X />
@@ -246,7 +295,7 @@ export function SharePanel({
               items={accessLabels}
               value={access}
               onValueChange={(next) => changeAccess(next as GeneralAccess)}
-              disabled={busy || !shares}
+              disabled={!editable}
             >
               <SelectTrigger size="sm" aria-label={t.slide.shareAccess}>
                 <SelectValue />
@@ -258,6 +307,19 @@ export function SharePanel({
               </SelectContent>
             </Select>
             <p className="mt-1 text-[12px] text-muted-foreground">{accessHints[access]}</p>
+            {leftovers.length > 0 && (
+              <div className="mt-1.5 flex items-center justify-between gap-2">
+                <p className="text-[12px] text-destructive">{t.slide.shareOlderLinkLive}</p>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!editable}
+                  onClick={() => void run(() => revokeShares(leftovers))}
+                >
+                  {t.slide.shareRemoveOlderLink}
+                </Button>
+              </div>
+            )}
           </div>
         </div>
 

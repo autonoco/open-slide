@@ -133,6 +133,8 @@ export const zhTW: Locale = {
     shareGuestFailed: '無法設定登入',
     shareCopyGuestLink: '複製其連結',
     shareRemoveGuest: '移除存取權',
+    shareOlderLinkLive: '先前的通用連結仍然有效。',
+    shareRemoveOlderLink: '移除',
     shareEmbed: '嵌入',
     toastGuestLinkCopied: '已複製連結。請傳送給 {email}。',
     exportAsHtml: '匯出為 HTML',

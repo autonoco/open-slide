@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   type DocumentShare,
   generalAccess,
   generalShare,
-  guestRows,
+  guestLinks,
   isEmail,
+  revokeShares,
   sharesReplacedBy,
 } from './document-shares.ts';
 
@@ -23,6 +24,8 @@ const share = (
     url: `https://app.example/d/${id}`,
     ...extra,
   }) satisfies DocumentShare;
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe('document shares', () => {
   it('reads general access from the widest live link', () => {
@@ -43,20 +46,29 @@ describe('document shares', () => {
     expect(sharesReplacedBy(all, 'restricted').map((s) => s.id)).toEqual(['a', 'b']);
   });
 
-  it('lists each guest with the share it came from', () => {
-    const guests = guestRows([
-      share('a', 'emails', {
-        guests: [
-          { email: 'one@x.test', invitation: 'pending' },
-          { email: 'two@x.test', invitation: 'sent', sent_at: 'now' },
-        ],
-      }),
-      share('b', 'workspace'),
-    ]);
-    expect(guests.map((row) => [row.share.id, row.guest.email])).toEqual([
-      ['a', 'one@x.test'],
-      ['a', 'two@x.test'],
-    ]);
+  it('lists each guest link once, with every guest it names', () => {
+    const group = share('a', 'emails', {
+      guests: [
+        { email: 'one@x.test', invitation: 'pending' },
+        { email: 'two@x.test', invitation: 'sent', sent_at: 'now' },
+      ],
+    });
+    expect(guestLinks([group, share('b', 'workspace'), share('c', 'emails')])).toEqual([group]);
+  });
+
+  it('tries every revoke, then reports the first failure', async () => {
+    const asked: string[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const { share_id } = JSON.parse(String(init.body)) as { share_id: string };
+      asked.push(share_id);
+      return share_id === 'a'
+        ? Response.json({ error: { message: 'no' } }, { status: 503 })
+        : Response.json({ ok: true });
+    });
+    await expect(revokeShares([share('a', 'workspace'), share('b', 'public')])).rejects.toThrow(
+      'no',
+    );
+    expect(asked.sort()).toEqual(['a', 'b']);
   });
 
   it('accepts only an address', () => {

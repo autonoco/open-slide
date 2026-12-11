@@ -134,6 +134,8 @@ export const en: Locale = {
     shareGuestFailed: "Couldn't set up sign-in",
     shareCopyGuestLink: 'Copy their link',
     shareRemoveGuest: 'Remove access',
+    shareOlderLinkLive: 'An earlier general link still works.',
+    shareRemoveOlderLink: 'Remove it',
     shareEmbed: 'Embed',
     toastGuestLinkCopied: 'Link copied. Send it to {email}.',
     exportAsHtml: 'Export as HTML',

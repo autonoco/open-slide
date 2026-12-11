@@ -140,6 +140,8 @@ export type Locale = {
     shareGuestFailed: string;
     shareCopyGuestLink: string;
     shareRemoveGuest: string;
+    shareOlderLinkLive: string;
+    shareRemoveOlderLink: string;
     shareEmbed: string;
     toastGuestLinkCopied: string;
     exportAsHtml: string;

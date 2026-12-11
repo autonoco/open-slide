@@ -134,6 +134,8 @@ export const ja: Locale = {
     shareGuestFailed: 'サインインを準備できませんでした',
     shareCopyGuestLink: 'リンクをコピー',
     shareRemoveGuest: 'アクセスを削除',
+    shareOlderLinkLive: '以前の共有リンクがまだ有効です。',
+    shareRemoveOlderLink: '削除',
     shareEmbed: '埋め込み',
     toastGuestLinkCopied: 'リンクをコピーしました。{email} に送ってください。',
     exportAsHtml: 'HTML として書き出し',

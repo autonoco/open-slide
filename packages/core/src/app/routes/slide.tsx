@@ -866,6 +866,11 @@ export function Slide() {
                     shares={
                       documentShares.state.status === 'ready' ? documentShares.state.shares : null
                     }
+                    refreshError={
+                      documentShares.state.status === 'ready'
+                        ? documentShares.state.refreshError
+                        : null
+                    }
                     refresh={documentShares.refresh}
                     trigger={shareIcon}
                     triggerLabel={t.slide.share}

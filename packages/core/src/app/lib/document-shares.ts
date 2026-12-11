@@ -78,6 +78,13 @@ export async function revokeShare(shareId: string): Promise<void> {
   await call('revoke', { share_id: shareId });
 }
 
+/** Revokes every one of these links, not stopping at a failure; throws the first failure after. */
+export async function revokeShares(shares: readonly DocumentShare[]): Promise<void> {
+  const results = await Promise.allSettled(shares.map((share) => revokeShare(share.id)));
+  const failed = results.find((result) => result.status === 'rejected');
+  if (failed) throw failed.reason;
+}
+
 /** Who reaches the deck without being added by name: anyone, the workspace, or nobody else. */
 export function generalAccess(shares: readonly DocumentShare[]): GeneralAccess {
   if (shares.some((share) => share.audience === 'public')) return 'public';
@@ -107,11 +114,12 @@ export function sharesReplacedBy(
   );
 }
 
-/** One row per invited guest, with the link that guest opens. */
-export function guestRows(shares: readonly DocumentShare[]) {
-  return shares
-    .filter((share) => share.audience === 'emails')
-    .flatMap((share) => share.guests.map((guest) => ({ share, guest })));
+/**
+ * The guest links, one per share. A guest link may name several guests (the assistant can make
+ * one for a group); there is no per-guest revoke, so removing access takes back the whole link.
+ */
+export function guestLinks(shares: readonly DocumentShare[]): DocumentShare[] {
+  return shares.filter((share) => share.audience === 'emails' && share.guests.length > 0);
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u;

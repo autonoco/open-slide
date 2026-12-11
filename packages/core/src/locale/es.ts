@@ -135,6 +135,8 @@ export const es: Locale = {
     shareGuestFailed: 'No se pudo preparar el inicio de sesión',
     shareCopyGuestLink: 'Copiar su enlace',
     shareRemoveGuest: 'Quitar acceso',
+    shareOlderLinkLive: 'Un enlace general anterior sigue funcionando.',
+    shareRemoveOlderLink: 'Quitarlo',
     shareEmbed: 'Insertar',
     toastGuestLinkCopied: 'Enlace copiado. Envíaselo a {email}.',
     exportAsHtml: 'Exportar como HTML',
