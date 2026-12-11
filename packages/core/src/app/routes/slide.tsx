@@ -52,6 +52,7 @@ import {
 import { SaveBar } from '@/components/inspector/save-bar';
 import { EditorSidebar } from '@/components/panel/editor-sidebar';
 import { ResizeHandle, useStoredWidth } from '@/components/panel/resize-handle';
+import { SharePanel, useDocumentShares } from '@/components/share/share-panel';
 import { DesignProvider } from '@/components/style-panel/design-provider';
 import { DesignToggleButton } from '@/components/style-panel/style-panel';
 import { Button, buttonVariants } from '@/components/ui/button';
@@ -172,6 +173,7 @@ export function Slide() {
   const openOverview = useCallback(() => setOverviewOpen(true), []);
   const [commandOpen, setCommandOpen] = useState(false);
   const { open: agentOpen, toggle: toggleAgent } = useAgentDock();
+  const documentShares = useDocumentShares(slideId);
   useSessionHandoff(slideId);
   useLayoutEffect(() => {
     if (agentOpen) setDesignOpen(false);
@@ -667,6 +669,23 @@ export function Slide() {
   const copyEmbedCode = () =>
     copyToClipboard(embedCode(slideEmbedUrl(), title), t.slide.toastCopyEmbedCodeSuccess);
 
+  const shareIcon = (
+    <span className="relative grid size-4 place-items-center">
+      <Share2
+        className={cn(
+          'col-start-1 row-start-1 size-4 transition-opacity duration-200',
+          linkCopied ? 'opacity-0' : 'opacity-100',
+        )}
+      />
+      <Check
+        className={cn(
+          'col-start-1 row-start-1 size-4 transition-opacity duration-200',
+          linkCopied ? 'opacity-100' : 'opacity-0',
+        )}
+      />
+    </span>
+  );
+
   const exportHtml = async () => {
     if (!slide || exporting) return;
     setExporting(true);
@@ -839,47 +858,52 @@ export function Slide() {
 
             <div className="col-start-3 row-start-1 flex items-center justify-end gap-1">
               {view === 'slides' && !narrowToolbar && <InspectModeSwitcher />}
-              {view === 'slides' && !compactToolbar && (
-                <DropdownMenu>
-                  <DropdownMenuTrigger
-                    type="button"
-                    aria-label={t.slide.share}
-                    title={t.slide.share}
-                    className={buttonVariants({ variant: 'ghost', size: 'icon-sm' })}
-                  >
-                    <span className="relative grid size-4 place-items-center">
-                      <Share2
-                        className={cn(
-                          'col-start-1 row-start-1 size-4 transition-opacity duration-200',
-                          linkCopied ? 'opacity-0' : 'opacity-100',
-                        )}
-                      />
-                      <Check
-                        className={cn(
-                          'col-start-1 row-start-1 size-4 transition-opacity duration-200',
-                          linkCopied ? 'opacity-100' : 'opacity-0',
-                        )}
-                      />
-                    </span>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="min-w-[200px]">
-                    <DropdownMenuGroup>
-                      <DropdownMenuItem onClick={copyLink}>
-                        <Link2 />
-                        {t.slide.copyLink}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem onClick={copyEmbedLink}>
-                        <AppWindow />
-                        {t.slide.copyEmbedLink}
-                      </DropdownMenuItem>
-                      <DropdownMenuItem onClick={copyEmbedCode}>
-                        <Code />
-                        {t.slide.copyEmbedCode}
-                      </DropdownMenuItem>
-                    </DropdownMenuGroup>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              )}
+              {view === 'slides' &&
+                !compactToolbar &&
+                documentShares.state.status !== 'unavailable' && (
+                  <SharePanel
+                    documentId={slideId}
+                    shares={
+                      documentShares.state.status === 'ready' ? documentShares.state.shares : null
+                    }
+                    refresh={documentShares.refresh}
+                    trigger={shareIcon}
+                    triggerLabel={t.slide.share}
+                    copy={copyToClipboard}
+                    onCopyEmbedLink={copyEmbedLink}
+                    onCopyEmbedCode={copyEmbedCode}
+                  />
+                )}
+              {view === 'slides' &&
+                !compactToolbar &&
+                documentShares.state.status === 'unavailable' && (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      type="button"
+                      aria-label={t.slide.share}
+                      title={t.slide.share}
+                      className={buttonVariants({ variant: 'ghost', size: 'icon-sm' })}
+                    >
+                      {shareIcon}
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="min-w-[200px]">
+                      <DropdownMenuGroup>
+                        <DropdownMenuItem onClick={copyLink}>
+                          <Link2 />
+                          {t.slide.copyLink}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onClick={copyEmbedLink}>
+                          <AppWindow />
+                          {t.slide.copyEmbedLink}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onClick={copyEmbedCode}>
+                          <Code />
+                          {t.slide.copyEmbedCode}
+                        </DropdownMenuItem>
+                      </DropdownMenuGroup>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )}
               {view === 'slides' && allowHtmlDownload && !compactToolbar && (
                 <DropdownMenu>
                   <DropdownMenuTrigger
