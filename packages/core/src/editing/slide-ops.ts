@@ -21,6 +21,22 @@ async function slideIdTaken(root: string, slideId: string): Promise<boolean> {
   return names.some((name) => name.toLowerCase() === want);
 }
 
+export type SlideDirectoryPublication = {
+  authoringRoot: string;
+  install: (slideId: string, populate: (directory: string) => Promise<void>) => Promise<void>;
+};
+
+async function isReservedSlideId(
+  root: string,
+  slideId: string,
+  publication?: SlideDirectoryPublication,
+): Promise<boolean> {
+  return (
+    (await slideIdTaken(root, slideId)) ||
+    (publication !== undefined && (await slideIdTaken(publication.authoringRoot, slideId)))
+  );
+}
+
 const slidesRootQueues = new Map<string, Promise<unknown>>();
 
 // The id check and the copy must not interleave across requests: two copies
@@ -138,10 +154,11 @@ export function duplicateSlideDir(
   slideId: string,
   desiredId?: string,
   authoringSource?: string,
+  publication?: SlideDirectoryPublication,
 ): Promise<DuplicateResult> {
   const root = path.resolve(slidesRoot);
   return withSlidesRootLock(root, () =>
-    duplicateSlideDirLocked(root, slideId, desiredId, authoringSource),
+    duplicateSlideDirLocked(root, slideId, desiredId, authoringSource, publication),
   );
 }
 
@@ -150,6 +167,7 @@ async function duplicateSlideDirLocked(
   slideId: string,
   desiredId?: string,
   authoringSource?: string,
+  publication?: SlideDirectoryPublication,
 ): Promise<DuplicateResult> {
   if (!SLIDE_ID_RE.test(slideId)) return { ok: false, status: 400, error: 'invalid slideId' };
 
@@ -172,14 +190,14 @@ async function duplicateSlideDirLocked(
     if (!dstDir.startsWith(root + path.sep)) {
       return { ok: false, status: 400, error: 'invalid newId' };
     }
-    if (await slideIdTaken(root, newId)) {
+    if (await isReservedSlideId(root, newId, publication)) {
       return { ok: false, status: 409, error: 'slide already exists' };
     }
   } else {
     let suffix = 1;
     while (true) {
       newId = suffix === 1 ? `${slideId}-copy` : `${slideId}-copy-${suffix}`;
-      if (await slideIdTaken(root, newId)) {
+      if (await isReservedSlideId(root, newId, publication)) {
         suffix++;
         continue;
       }
@@ -211,11 +229,15 @@ async function duplicateSlideDirLocked(
   }
 
   try {
-    await fs.cp(srcDir, dstDir, { recursive: true, errorOnExist: true, force: false });
-    await fs.writeFile(path.join(dstDir, 'index.tsx'), copiedEntrySource, 'utf8');
+    const populate = async (directory: string) => {
+      await fs.cp(srcDir, directory, { recursive: true, errorOnExist: true, force: false });
+      await fs.writeFile(path.join(directory, 'index.tsx'), copiedEntrySource, 'utf8');
+    };
+    if (publication) await publication.install(newId, populate);
+    else await populate(dstDir);
     return { ok: true, slideId: newId };
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+    if (['EEXIST', 'ENOTEMPTY'].includes((err as NodeJS.ErrnoException).code ?? '')) {
       return { ok: false, status: 409, error: 'slide already exists' };
     }
     return { ok: false, status: 500, error: String((err as Error).message ?? err) };
@@ -237,6 +259,7 @@ export default [Blank] satisfies Page[];
 
 export async function createBlankSlideDir(
   slidesRoot: string,
+  publication?: SlideDirectoryPublication,
 ): Promise<
   { ok: true; slideId: string; file: string } | { ok: false; status: number; error: string }
 > {
@@ -244,17 +267,24 @@ export async function createBlankSlideDir(
   await fs.mkdir(root, { recursive: true });
   for (let suffix = 1; suffix < 1000; suffix++) {
     const slideId = suffix === 1 ? 'untitled' : `untitled-${suffix}`;
-    if (await slideIdTaken(root, slideId)) continue;
+    if (await isReservedSlideId(root, slideId, publication)) continue;
     const dir = path.join(root, slideId);
+    const populate = async (directory: string) => {
+      await fs.mkdir(directory);
+      await fs.writeFile(
+        path.join(directory, 'index.tsx'),
+        blankSlideSource(new Date().toISOString()),
+        'utf8',
+      );
+    };
     try {
-      await fs.mkdir(dir);
+      if (publication) await publication.install(slideId, populate);
+      else await populate(dir);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      if (['EEXIST', 'ENOTEMPTY'].includes((err as NodeJS.ErrnoException).code ?? '')) continue;
       return { ok: false, status: 500, error: String((err as Error).message ?? err) };
     }
-    const file = path.join(dir, 'index.tsx');
-    await fs.writeFile(file, blankSlideSource(new Date().toISOString()), 'utf8');
-    return { ok: true, slideId, file };
+    return { ok: true, slideId, file: path.join(dir, 'index.tsx') };
   }
   return { ok: false, status: 409, error: 'no free slide id' };
 }

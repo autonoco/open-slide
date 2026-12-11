@@ -98,6 +98,12 @@ function planEnsureImagePlaceholderImport(ast: t.File): Splice | null {
   };
 }
 
+export function hasAssetImport(source: string, assetPath: string): boolean {
+  const ast = parseSource(source);
+  if (!ast) return source.includes(assetPath);
+  return findImports(ast).some((item) => item.source.split(/[?#]/, 1)[0] === assetPath);
+}
+
 export function findAssetUsages(source: string, assetPath: string): number {
   const ast = parseSource(source);
   if (!ast) return 0;

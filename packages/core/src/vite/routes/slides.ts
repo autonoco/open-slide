@@ -11,7 +11,6 @@ import {
   removePageFromDefaultExportInSource,
   reorderDefaultExportPagesInSource,
   reorderPageAlignedArrayInSource,
-  resolveSlideEntry,
   rmSlideDir,
   SLIDE_ID_RE,
   updateMetaTitleInSource,
@@ -79,16 +78,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
     source.publishSaved(server, slideId, content);
   const lifecycle = <T>(action: () => Promise<T>) => withSlideLifecycleLock(ctx.slidesRoot, action);
 
-  async function seedSlide(slideId: string, file: string) {
-    try {
-      await source.seed(server.config.logger, slideId, file);
-      return true;
-    } catch (error) {
-      await rmSlideDir(ctx.slidesRoot, slideId);
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
-      throw error;
-    }
-  }
+  const publication = source.publication(server.config.logger);
   server.middlewares.use('/__slides', async (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://local');
     const method = req.method ?? 'GET';
@@ -99,17 +89,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (!requestCheck.ok) {
           return json(res, requestCheck.status, { error: requestCheck.error });
         }
-        const created = await lifecycle(async () => {
-          const result = await createBlankSlideDir(ctx.slidesRoot);
-          if (result.ok && !(await seedSlide(result.slideId, result.file))) {
-            return {
-              ok: false as const,
-              status: 409,
-              error: 'Slide ID already exists in the authoring directory.',
-            };
-          }
-          return result;
-        });
+        const created = await lifecycle(() => createBlankSlideDir(ctx.slidesRoot, publication));
         if (!created.ok) return json(res, created.status, { error: created.error });
         recordWrite(created.file);
         invalidateSlidesModule(server);
@@ -260,16 +240,14 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             const authoring = ctx.editorActionSourceRoot ? await readSlideSource(entry) : undefined;
             if (authoring === null)
               return { ok: false as const, status: 404, error: 'slide not found' };
-            const result = await duplicateSlideDir(ctx.slidesRoot, slideId, newId, authoring);
+            const result = await duplicateSlideDir(
+              ctx.slidesRoot,
+              slideId,
+              newId,
+              authoring,
+              publication,
+            );
             if (result.ok) {
-              const file = resolveSlideEntry(ctx.slidesRoot, result.slideId);
-              if (!file || !(await seedSlide(result.slideId, file))) {
-                return {
-                  ok: false as const,
-                  status: 409,
-                  error: 'Slide ID already exists in the authoring directory.',
-                };
-              }
               const manifest = await readManifest(ctx.manifestPath);
               const folderId = manifest.assignments[slideId];
               if (folderId) {

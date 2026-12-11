@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Logger, ViteDevServer } from 'vite';
-import { resolveSlideEntry } from '../editing/slide-ops.ts';
+import { resolveSlideEntry, type SlideDirectoryPublication } from '../editing/slide-ops.ts';
 import { withFileLock } from './file-lock.ts';
 import { readSlideSource } from './routes/context.ts';
 
@@ -34,30 +34,66 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     }
   }
 
-  async function seed(logger: Logger, slideId: string, compiled: string) {
-    if (!authoringRoot) return;
-    const authoring = entry(slideId);
-    if (!authoring) throw new Error('invalid slideId');
-    await withFileLock(authoring, async () => {
-      const content = await fs.readFile(compiled, 'utf8');
-      await fs.mkdir(path.dirname(authoring), { recursive: true });
-      const temp = `${authoring}.${randomUUID()}.tmp`;
-      try {
-        await fs.writeFile(temp, content, 'utf8');
-        await fs.link(temp, authoring);
-      } finally {
+  function publication(logger: Logger): SlideDirectoryPublication | undefined {
+    if (!authoringRoot) return undefined;
+    return {
+      authoringRoot,
+      async install(slideId, populate) {
+        const authoring = entry(slideId);
+        if (!authoring) throw new Error('invalid slideId');
+        const authoringDir = path.dirname(authoring);
+        const staging = await fs.mkdtemp(path.join(compiledRoot, '.open-slide-stage-'));
+        const stagedSlide = path.join(staging, slideId);
         try {
-          await fs.rm(temp, { force: true });
-        } catch (error) {
-          logger.warn(
-            `[open-slide] Could not remove temporary source for ${slideId}: ${String(error)}`,
-          );
+          await populate(stagedSlide);
+          const content = await fs.readFile(path.join(stagedSlide, 'index.tsx'), 'utf8');
+          await withFileLock(authoring, async () => {
+            await fs.mkdir(authoringRoot, { recursive: true });
+            await fs.mkdir(authoringDir);
+            let seeded = false;
+            try {
+              await seed(logger, authoring, content);
+              seeded = true;
+              // Until the rename, Vite cannot discover the staged slide.
+              await fs.rename(stagedSlide, path.join(compiledRoot, slideId));
+            } catch (error) {
+              if (seeded) await cleanup(logger, authoring, false);
+              try {
+                await fs.rmdir(authoringDir);
+              } catch (cleanupError) {
+                logger.warn(
+                  `[open-slide] Could not remove unpublished slide directory ${authoringDir}: ${String(cleanupError)}`,
+                );
+              }
+              throw error;
+            }
+          });
+        } finally {
+          await cleanup(logger, staging, true);
         }
-      }
-    });
+      },
+    };
   }
 
-  return { entry, publish, publishSaved, seed };
+  return { entry, publish, publishSaved, publication };
+}
+
+async function seed(logger: Logger, authoring: string, content: string) {
+  const temp = `${authoring}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temp, content, 'utf8');
+    await fs.link(temp, authoring);
+  } finally {
+    await cleanup(logger, temp, false);
+  }
+}
+
+async function cleanup(logger: Logger, file: string, recursive: boolean) {
+  try {
+    await fs.rm(file, { recursive, force: true });
+  } catch (error) {
+    logger.warn(`[open-slide] Could not remove ${file}: ${String(error)}`);
+  }
 }
 
 export function withSlideLifecycleLock<T>(compiledRoot: string, action: () => Promise<T>) {

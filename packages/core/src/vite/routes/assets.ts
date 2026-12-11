@@ -1,7 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { ViteDevServer } from 'vite';
-import { findAssetUsages, findReferencedAssets } from '../../editing/revert-asset.ts';
+import {
+  findAssetUsages,
+  findReferencedAssets,
+  hasAssetImport,
+} from '../../editing/revert-asset.ts';
 import { resolveSlideEntry, SLIDE_ID_RE } from '../../editing/slide-ops.ts';
 import {
   ASSET_MAX_BYTES,
@@ -13,6 +17,8 @@ import {
   validateAssetName,
 } from '../../files/assets.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
+import { withFileLock } from '../file-lock.ts';
+import { slideSource, withSlideLifecycleLock } from '../slide-source.ts';
 import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
 
 // GET    /__assets/:scope                     list assets in slide or @global
@@ -24,12 +30,13 @@ import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
 
 export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): void {
   const sourceRoot = ctx.editorActionSourceRoot ?? ctx.slidesRoot;
+  const slides = slideSource(ctx.slidesRoot, ctx.editorActionSourceRoot);
 
-  async function* sources(scope: string) {
+  async function* sources(scope: string, root = sourceRoot) {
     let slideIds = [scope];
     if (scope === GLOBAL_SCOPE) {
       try {
-        const entries = await fs.readdir(sourceRoot, { withFileTypes: true });
+        const entries = await fs.readdir(root, { withFileTypes: true });
         slideIds = entries
           .filter((entry) => entry.isDirectory() && SLIDE_ID_RE.test(entry.name))
           .map((entry) => entry.name);
@@ -39,11 +46,46 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
       }
     }
     for (const slideId of slideIds) {
-      const entry = resolveSlideEntry(sourceRoot, slideId);
+      const entry = resolveSlideEntry(root, slideId);
       if (!entry) continue;
       const source = await readSlideSource(entry);
       if (source !== null) yield { slideId, source };
     }
+  }
+
+  async function removeAsset(scope: string, filename: string, file: string) {
+    if (ctx.editorActionSourceRoot) {
+      const assetPath = scope === GLOBAL_SCOPE ? `@assets/${filename}` : `./assets/${filename}`;
+      for await (const { source } of sources(scope)) {
+        if (hasAssetImport(source, assetPath)) {
+          return { status: 409, body: { error: 'Asset is still imported by saved slide source.' } };
+        }
+      }
+      for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
+        if (!hasAssetImport(source, assetPath)) continue;
+        const entry = slides.entry(slideId);
+        const published =
+          entry &&
+          (await withFileLock(entry, async () => {
+            const saved = await readSlideSource(entry);
+            if (saved === null || hasAssetImport(saved, assetPath)) return false;
+            await slides.publish(slideId, saved);
+            return true;
+          }));
+        if (!published) {
+          return { status: 409, body: { error: 'Asset is still imported by a served slide.' } };
+        }
+      }
+    }
+    try {
+      await fs.unlink(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { status: 404, body: { error: 'asset not found' } };
+      }
+      throw error;
+    }
+    return { status: 200, body: { ok: true } };
   }
 
   server.middlewares.use('/__assets', async (req, res, next) => {
@@ -257,26 +299,11 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           if (!requestCheck.ok) {
             return json(res, requestCheck.status, { error: requestCheck.error });
           }
-          if (ctx.editorActionSourceRoot) {
-            const assetPath =
-              slideId === GLOBAL_SCOPE ? `@assets/${filename}` : `./assets/${filename}`;
-            for await (const { source } of sources(slideId)) {
-              if (findReferencedAssets(source, [assetPath]).has(assetPath)) {
-                return json(res, 409, {
-                  error: 'Asset is still referenced by saved slide source.',
-                });
-              }
-            }
-          }
-          try {
-            await fs.unlink(file);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-              return json(res, 404, { error: 'asset not found' });
-            }
-            throw err;
-          }
-          return json(res, 200, { ok: true });
+          const remove = () => removeAsset(slideId, filename, file);
+          const result = ctx.editorActionSourceRoot
+            ? await withSlideLifecycleLock(ctx.slidesRoot, remove)
+            : await remove();
+          return json(res, result.status, result.body);
         }
       }
 

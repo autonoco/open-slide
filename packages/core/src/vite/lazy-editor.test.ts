@@ -283,6 +283,112 @@ describe('lazy editor source and revisions', () => {
     await expect(readFile(compiled, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('allocates past authoring-only IDs left by interrupted deletion', async () => {
+    const interruptedIds = ['untitled', 'example-copy'];
+    for (const id of interruptedIds) {
+      await writeFixture('compiled', id);
+      await writeFixture('authoring', id);
+    }
+    const remove = fs.rm;
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+      if (interruptedIds.some((id) => file === path.join(root, 'authoring', id))) {
+        throw new Error('authoring directory unavailable');
+      }
+      return remove(file, options);
+    });
+    try {
+      for (const id of interruptedIds) {
+        const result = await jsonRequest(`/__slides/${id}`, {}, 'DELETE');
+        expect(result.ok).toBe(false);
+        await result.json();
+        await expect(
+          readFile(path.join(root, 'compiled', id, 'index.tsx'), 'utf8'),
+        ).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+      }
+    } finally {
+      spy.mockRestore();
+    }
+
+    const created = await jsonRequest('/__slides', {});
+    await expect(created.json()).resolves.toMatchObject({ ok: true, slideId: 'untitled-2' });
+    const duplicated = await jsonRequest('/__slides/example/duplicate', {});
+    await expect(duplicated.json()).resolves.toMatchObject({ ok: true, slideId: 'example-copy-2' });
+    const namedCopy = await jsonRequest('/__slides/example/duplicate', { newId: 'EXAMPLE-COPY' });
+    expect(namedCopy.status).toBe(409);
+
+    for (const id of interruptedIds) {
+      expect(await readFile(path.join(root, 'authoring', id, 'index.tsx'), 'utf8')).toBe(initial);
+      expect((await jsonRequest(`/__slides/${id}`, {}, 'DELETE')).ok).toBe(true);
+    }
+  });
+
+  it.each([
+    ['/__slides', 'untitled'],
+    ['/__slides/example/duplicate', 'example-copy'],
+  ])('keeps %s out of Vite until authoring is installed', async (route, id) => {
+    const destination = path.join(root, 'compiled', id, 'index.tsx');
+    const saved = path.join(root, 'authoring', id, 'index.tsx');
+    const link = fs.link;
+    const atPublication = vi.fn();
+    const spy = vi.spyOn(fs, 'link').mockImplementation(async (temp, target) => {
+      if (target === saved) {
+        try {
+          atPublication(await readFile(destination, 'utf8'));
+        } catch (error) {
+          atPublication((error as NodeJS.ErrnoException).code);
+        }
+        throw new Error('could not install authoritative source');
+      }
+      return link(temp, target);
+    });
+    try {
+      const failed = await jsonRequest(route, {});
+      expect(failed.status).toBe(500);
+      expect(atPublication).toHaveBeenCalledExactlyOnceWith('ENOENT');
+      await expect(readFile(destination, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(readFile(saved, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      spy.mockRestore();
+    }
+
+    const retried = await jsonRequest(route, {});
+    await expect(retried.json()).resolves.toMatchObject({ ok: true, slideId: id });
+    expect(await readFile(destination, 'utf8')).toBe(await readFile(saved, 'utf8'));
+  });
+
+  it('cleans up its authoring entry if publishing the compiled directory fails', async () => {
+    const stage = path.join(root, 'compiled', 'untitled');
+    const saved = path.join(root, 'authoring', 'untitled', 'index.tsx');
+    const rename = fs.rename;
+    const atPublication = vi.fn();
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === stage) {
+        atPublication(await readFile(saved, 'utf8'));
+        throw new Error('could not publish compiled directory');
+      }
+      return rename(from, to);
+    });
+    try {
+      const failed = await jsonRequest('/__slides', {});
+      expect(failed.status).toBe(500);
+      expect(atPublication).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining('export default'),
+      );
+      await expect(readFile(saved, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(readFile(path.join(stage, 'index.tsx'), 'utf8')).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    await expect((await jsonRequest('/__slides', {})).json()).resolves.toMatchObject({
+      ok: true,
+      slideId: 'untitled',
+    });
+  });
+
   it('keeps a new slide available when only temporary source cleanup fails', async () => {
     const remove = fs.rm;
     const spy = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
@@ -334,6 +440,41 @@ describe('lazy editor source and revisions', () => {
       expect(await readFile(compiled, 'utf8')).toBe(initial);
     },
   );
+
+  it('keeps an imported asset until a failed revert reaches Vite', async () => {
+    const assetDir = path.join(root, 'assets');
+    const assetFile = path.join(assetDir, 'saved.png');
+    const assetPath = '@assets/saved.png';
+    const withAsset = `import saved from '${assetPath}';\nexport default [() => <img src={saved} />];`;
+    await mkdir(assetDir, { recursive: true });
+    await writeFile(assetFile, 'image');
+    await writeFile(authoring, withAsset);
+    await writeFile(compiled, withAsset);
+    const deleteAsset = () =>
+      fetch(new URL('/__assets/@global/saved.png', origin), { method: 'DELETE' });
+
+    const rename = fs.rename;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === compiled) throw new Error('compiled entry unavailable');
+      return rename(from, to);
+    });
+    try {
+      const reverted = await jsonRequest('/__edit/revert-asset', { assetPath });
+      expect(reverted.status).toBe(500);
+      await expect(reverted.json()).resolves.toMatchObject({ error: 'compiled entry unavailable' });
+      expect(await readFile(authoring, 'utf8')).toContain('<ImagePlaceholder');
+      expect(await readFile(compiled, 'utf8')).toBe(withAsset);
+      const blocked = await deleteAsset();
+      expect(blocked.status).toBe(500);
+      expect(await readFile(assetFile, 'utf8')).toBe('image');
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect((await deleteAsset()).status).toBe(200);
+    expect(await readFile(compiled, 'utf8')).toBe(await readFile(authoring, 'utf8'));
+    await expect(readFile(assetFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
 
   it('retires deleted authoring content before another slide uses the same ID', async () => {
     const other = await Promise.all([

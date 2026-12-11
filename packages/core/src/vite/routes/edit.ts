@@ -192,10 +192,8 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           const result = applyRevertAsset(source, assetPath);
           if (!result.ok) return json(res, result.status, { error: result.error });
           const changed = result.source !== source;
-          if (changed) {
-            await fs.writeFile(file, result.source, 'utf8');
-            await publishSaved(server, slideId, result.source);
-          }
+          if (changed) await fs.writeFile(file, result.source, 'utf8');
+          await publish(slideId, result.source);
           return json(res, 200, { ok: true, changed });
         });
       }
