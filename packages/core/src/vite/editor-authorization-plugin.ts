@@ -33,10 +33,6 @@ export function editorAuthorizationPlugin(authorize?: EditorRequestAuthorizer): 
           return requireEditor(req, res, next);
         });
       }
-      server.middlewares.use('/__slides/retirements', (req, res, next) => {
-        if (req.method !== 'GET') return next();
-        return requireEditor(req, res, next);
-      });
     },
   };
 }

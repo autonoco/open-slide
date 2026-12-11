@@ -343,6 +343,9 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         const requestCheck = validateMutationRequest(req);
         if (!requestCheck.ok) return json(res, requestCheck.status, { error: requestCheck.error });
         if (!publication) return json(res, 200, { retirements: [] });
+        if ((await ctx.authorizeEditorRequest?.(req)) !== true) {
+          return json(res, 403, { error: 'Editor access required.' });
+        }
         return await lifecycle(async () => {
           const pending = await source.listRetiredSlideIds();
           if (pending.length === 0) return json(res, 200, { retirements: [] });
