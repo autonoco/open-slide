@@ -5,6 +5,7 @@ import { type DesignSystem, defaultDesign } from '../app/lib/design.ts';
 import { type AstNode, parseSource, tryParse } from '../editing/babel-walk.ts';
 import { jsString } from '../editing/edit-ops.ts';
 import { validateMutationRequest } from '../http/request-guard.ts';
+import type { ResolvePublicEditorPath } from './editor-source-boundary.ts';
 import { withFileLock } from './file-lock.ts';
 import { json, readBody, readSlideSource } from './routes/context.ts';
 import { slideSource } from './slide-source.ts';
@@ -343,6 +344,7 @@ export type DesignPluginOptions = {
   userCwd: string;
   slidesDir?: string;
   editorActionSourceDir?: string;
+  resolvePublicEditorPath?: ResolvePublicEditorPath;
 };
 
 export function designPlugin(opts: DesignPluginOptions): Plugin {
@@ -350,7 +352,7 @@ export function designPlugin(opts: DesignPluginOptions): Plugin {
   const authoringRoot = opts.editorActionSourceDir
     ? path.resolve(opts.userCwd, opts.editorActionSourceDir)
     : undefined;
-  const slides = slideSource(slidesRoot, authoringRoot);
+  const slides = slideSource(slidesRoot, authoringRoot, opts.resolvePublicEditorPath);
 
   return {
     name: 'open-slide:design',

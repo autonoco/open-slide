@@ -89,7 +89,11 @@ async function pathExists(file: string): Promise<boolean> {
 }
 
 export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): void {
-  const source = slideSource(ctx.slidesRoot, ctx.editorActionSourceRoot);
+  const source = slideSource(
+    ctx.slidesRoot,
+    ctx.editorActionSourceRoot,
+    ctx.resolvePublicEditorPath,
+  );
   const publish = (slideId: string) => (content: string) =>
     source.publishForResponse(server, slideId, content);
   const lifecycle = <T>(action: () => Promise<T>) => withSlideLifecycleLock(ctx.slidesRoot, action);

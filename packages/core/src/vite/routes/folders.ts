@@ -40,7 +40,8 @@ export function registerFolderRoutes(server: ViteDevServer, ctx: ApiContext): vo
 
     try {
       if (method === 'GET' && url.pathname === '/') {
-        const manifest = await readManifest(ctx.manifestPath);
+        const file = await (ctx.resolvePublicEditorPath?.(ctx.manifestPath) ?? ctx.manifestPath);
+        const manifest = file ? await readManifest(file) : { folders: [], assignments: {} };
         return json(res, 200, manifest);
       }
 

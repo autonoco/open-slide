@@ -37,7 +37,11 @@ type AddCommentBody = {
 };
 
 export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): void {
-  const slides = slideSource(ctx.slidesRoot, ctx.editorActionSourceRoot);
+  const slides = slideSource(
+    ctx.slidesRoot,
+    ctx.editorActionSourceRoot,
+    ctx.resolvePublicEditorPath,
+  );
   const editComment = (
     res: ServerResponse,
     requestedId: string,

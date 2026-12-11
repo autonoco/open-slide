@@ -7,6 +7,7 @@ import { parseSource } from '../editing/babel-walk.ts';
 import { pageLayoutOfSource } from '../editing/slide-ops.ts';
 import { type EditorRequestAuthorizer, validateMutationRequest } from '../http/request-guard.ts';
 import { actionOrigin, broadcastEditorActions } from './editor-actions.ts';
+import type { ResolvePublicEditorPath } from './editor-source-boundary.ts';
 import { withFileLock } from './file-lock.ts';
 import { hasRecentWrite, recordWrite } from './recent-writes.ts';
 import { json, readBody, readSlideSource } from './routes/context.ts';
@@ -205,6 +206,7 @@ export type NotesPluginOptions = {
   editorActionSourceDir?: string;
   editorActionRelay?: EditorActionRelay;
   authorizeEditorRequest?: EditorRequestAuthorizer;
+  resolvePublicEditorPath?: ResolvePublicEditorPath;
 };
 
 export function notesPlugin(opts: NotesPluginOptions): Plugin {
@@ -238,7 +240,8 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
               opts.editorActionSourceDir && (await opts.authorizeEditorRequest?.(req)) === true;
             const file = (editor ? source : published).entry(slideId);
             if (!file) return json(res, 400, { error: 'invalid slideId' });
-            const layout = await readPageLayout(file);
+            const readable = editor ? file : await (opts.resolvePublicEditorPath?.(file) ?? file);
+            const layout = readable ? await readPageLayout(readable) : null;
             if (layout === null) return json(res, 404, { error: 'slide not found' });
             return json(res, 200, { layout });
           } catch (err) {

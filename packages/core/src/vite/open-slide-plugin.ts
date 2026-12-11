@@ -7,6 +7,7 @@ import { loadConfigFromFile, normalizePath, type Plugin, type ViteDevServer } fr
 import type { OpenSlideConfig } from '../config.ts';
 import { SLIDE_ID_RE } from '../editing/slide-ops.ts';
 import { foldersManifestPath, readManifest } from '../files/folders.ts';
+import type { ResolvePublicEditorPath } from './editor-source-boundary.ts';
 import { hasRecentWrite } from './recent-writes.ts';
 
 export type { OpenSlideConfig };
@@ -15,6 +16,7 @@ export type OpenSlidePluginOptions = {
   userCwd: string;
   config: OpenSlideConfig;
   coreVersion: string;
+  resolvePublicEditorPath?: ResolvePublicEditorPath;
 };
 
 const CONFIG_FILE = 'open-slide.config.ts';
@@ -103,15 +105,20 @@ export async function generateSlidesModule(
   slidesRoot: string,
   isDev: boolean,
   bundledDev = false,
+  resolvePublicEditorPath?: ResolvePublicEditorPath,
 ): Promise<{ code: string; ignored: string[] }> {
   const useDevUrls = isDev && !bundledDev;
   const scanned = await Promise.all(
     files.map(async (abs) => {
+      const file = await (resolvePublicEditorPath?.(abs) ?? abs);
+      if (!file) return null;
       const id = toId(abs, slidesRoot);
       const importPath = useDevUrls ? `@fs/${normalizePath(abs).replace(/^\/+/, '')}` : abs;
       const source =
-        !isDev && process.env.VITE_BUTTONS_WORKER_EDITOR === 'true' ? await fs.readFile(abs) : null;
-      const meta = source ? extractMeta(source.toString('utf8')) : await readSlideMeta(abs);
+        !isDev && process.env.VITE_BUTTONS_WORKER_EDITOR === 'true'
+          ? await fs.readFile(file)
+          : null;
+      const meta = source ? extractMeta(source.toString('utf8')) : await readSlideMeta(file);
       const sourceHash = source ? createHash('sha256').update(source).digest('hex') : '';
       return {
         id,
@@ -128,8 +135,9 @@ export async function generateSlidesModule(
   // filesystem paths, and the editing routes — all guarded by SLIDE_ID_RE. Drop
   // folders with an unusable id instead of listing them as slides that then fail
   // every folder/edit action; `load` warns about each ignored folder.
-  const entries = scanned.filter((e) => SLIDE_ID_RE.test(e.id));
-  const ignored = scanned.filter((e) => !SLIDE_ID_RE.test(e.id)).map((e) => e.id);
+  const publicEntries = scanned.filter((entry) => entry !== null);
+  const entries = publicEntries.filter((e) => SLIDE_ID_RE.test(e.id));
+  const ignored = publicEntries.filter((e) => !SLIDE_ID_RE.test(e.id)).map((e) => e.id);
 
   const ids = JSON.stringify(entries.map((e) => e.id).sort());
   const themesMap: Record<string, string> = {};
@@ -189,7 +197,7 @@ ${cases}
 }
 
 export function openSlidePlugin(opts: OpenSlidePluginOptions): Plugin {
-  const { userCwd, config, coreVersion } = opts;
+  const { userCwd, config, coreVersion, resolvePublicEditorPath } = opts;
   const slidesDir = config.slidesDir ?? 'slides';
   const slidesRoot = path.resolve(userCwd, slidesDir);
   const manifestPath = foldersManifestPath(slidesRoot);
@@ -247,7 +255,13 @@ export function openSlidePlugin(opts: OpenSlidePluginOptions): Plugin {
     async load(id) {
       if (id === resolved(SLIDES_VMOD)) {
         const files = await findSlides(userCwd, slidesDir);
-        const { code, ignored } = await generateSlidesModule(files, slidesRoot, isDev, bundledDev);
+        const { code, ignored } = await generateSlidesModule(
+          files,
+          slidesRoot,
+          isDev,
+          bundledDev,
+          resolvePublicEditorPath,
+        );
         for (const slideId of ignored) {
           if (warnedInvalidSlideIds.has(slideId)) continue;
           warnedInvalidSlideIds.add(slideId);
@@ -270,7 +284,8 @@ export function openSlidePlugin(opts: OpenSlidePluginOptions): Plugin {
         return `export default ${JSON.stringify(resolvedConfig)};\n`;
       }
       if (id === resolved(FOLDERS_VMOD)) {
-        const manifest = await readManifest(manifestPath);
+        const file = await (resolvePublicEditorPath?.(manifestPath) ?? manifestPath);
+        const manifest = file ? await readManifest(file) : { folders: [], assignments: {} };
         return `export default ${JSON.stringify(manifest)};\n`;
       }
       return null;

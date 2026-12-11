@@ -77,7 +77,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     staleChangeMessage,
     hasRetired,
     withCurrentSlide,
-  } = slideSource(ctx.slidesRoot, sourceRoot);
+  } = slideSource(ctx.slidesRoot, sourceRoot, ctx.resolvePublicEditorPath);
   const withEditorLock = (
     res: ServerResponse,
     requestedId: string,

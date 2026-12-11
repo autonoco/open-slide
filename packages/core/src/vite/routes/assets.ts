@@ -33,6 +33,16 @@ import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
 export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): void {
   const sourceRoot = ctx.editorActionSourceRoot ?? ctx.slidesRoot;
   const slides = slideSource(ctx.slidesRoot, ctx.editorActionSourceRoot);
+  const { resolvePublicEditorPath } = ctx;
+
+  async function publicAsset(file: string) {
+    if (!resolvePublicEditorPath) return { entry: file, target: file };
+    const directory = await resolvePublicEditorPath(path.dirname(file));
+    if (!directory) return null;
+    const entry = path.join(directory, path.basename(file));
+    const target = await resolvePublicEditorPath(entry);
+    return target ? { entry, target } : null;
+  }
 
   async function* sources(scope: string, root = sourceRoot) {
     let slideIds = [scope];
@@ -51,7 +61,13 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
       const entry = resolveSlideEntry(root, slideId);
       const lock = slides.entry(slideId);
       if (!entry || !lock) continue;
-      const source = await withFileLock(lock, () => readSlideSource(entry));
+      const source = await withFileLock(lock, async () => {
+        const file =
+          root === ctx.slidesRoot && resolvePublicEditorPath
+            ? await resolvePublicEditorPath(entry)
+            : entry;
+        return file ? readSlideSource(file) : null;
+      });
       if (source !== null) yield { slideId, source };
     }
   }
@@ -109,6 +125,7 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         }
         const file = resolveScopedAssetFile(ctx.slidesRoot, ctx.globalAssetsRoot, scope, filename);
         if (!file) return json(res, 400, { error: 'invalid path' });
+        if (!(await publicAsset(file))) return json(res, 404, { error: 'asset not found' });
         const editor =
           ctx.editorActionSourceRoot && (await ctx.authorizeEditorRequest?.(req)) === true;
         const usages: Array<{ slideId: string; count: number; manual?: true }> = [];
@@ -132,10 +149,12 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         const slideId = listMatch[1];
         const scopedDir = resolveScopedAssetsDir(ctx.slidesRoot, ctx.globalAssetsRoot, slideId);
         if (!scopedDir) return json(res, 400, { error: 'invalid slideId' });
+        const directory = await (resolvePublicEditorPath?.(scopedDir) ?? scopedDir);
+        if (!directory) return json(res, 200, { assets: [] });
 
         let entries: string[];
         try {
-          entries = await fs.readdir(scopedDir);
+          entries = await fs.readdir(directory);
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
             return json(res, 200, { assets: [] });
@@ -154,8 +173,13 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         }> = [];
         for (const name of entries) {
           if (!validateAssetName(name)) continue;
-          const stat = await fs.stat(path.join(scopedDir, name));
-          if (!stat.isFile()) continue;
+          const file = path.join(directory, name);
+          const target = await (resolvePublicEditorPath?.(file) ?? file);
+          if (!target) continue;
+          const stat = await fs.stat(target).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== 'ENOENT') throw error;
+          });
+          if (!stat?.isFile()) continue;
           assets.push({
             name,
             size: stat.size,
@@ -196,7 +220,9 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
 
         if (method === 'GET') {
           try {
-            const buf = await fs.readFile(file);
+            const asset = await publicAsset(file);
+            if (!asset) return json(res, 404, { error: 'asset not found' });
+            const buf = await fs.readFile(asset.target);
             res.statusCode = 200;
             res.setHeader('content-type', mimeForFilename(filename));
             res.setHeader('cache-control', 'no-store');
@@ -241,6 +267,8 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           if (oversized) return json(res, 413, { error: 'file too large' });
 
           const upload = async () => {
+            const asset = await publicAsset(file);
+            if (!asset) return json(res, 404, { error: 'asset not found' });
             if (ctx.editorActionSourceRoot && slideId !== GLOBAL_SCOPE) {
               const authoring = slides.entry(slideId);
               if (
@@ -253,18 +281,16 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
             }
             if (!overwrite) {
               try {
-                await fs.access(file);
+                await fs.access(asset.target);
                 return json(res, 409, { error: 'asset exists' });
               } catch {
                 // fall through — file does not exist, OK to write
               }
             }
 
-            const scopedDir = resolveScopedAssetsDir(ctx.slidesRoot, ctx.globalAssetsRoot, slideId);
-            if (!scopedDir) return json(res, 400, { error: 'invalid slideId' });
-            await fs.mkdir(scopedDir, { recursive: true });
-            await fs.writeFile(file, Buffer.concat(chunks));
-            const stat = await fs.stat(file);
+            await fs.mkdir(path.dirname(asset.target), { recursive: true });
+            await fs.writeFile(asset.target, Buffer.concat(chunks));
+            const stat = await fs.stat(asset.target);
             return json(res, 200, {
               ok: true,
               name: filename,
@@ -288,8 +314,6 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           const body = (await readBody(req)) as { name?: unknown };
           const target = validateAssetName(body.name);
           if (!target) return json(res, 400, { error: 'invalid name' });
-          if (target === filename) return json(res, 200, { ok: true, name: filename });
-
           const dest = resolveScopedAssetFile(
             ctx.slidesRoot,
             ctx.globalAssetsRoot,
@@ -299,8 +323,12 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           if (!dest) return json(res, 400, { error: 'invalid name' });
 
           const renameAsset = async () => {
+            const asset = await publicAsset(file);
+            const destination = await publicAsset(dest);
+            if (!asset || !destination) return json(res, 404, { error: 'asset not found' });
+            if (target === filename) return json(res, 200, { ok: true, name: filename });
             try {
-              await fs.access(dest);
+              await fs.access(destination.entry);
               return json(res, 409, { error: 'target exists' });
             } catch {
               // OK
@@ -310,7 +338,7 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
               return json(res, 409, { error: 'The asset is still imported by a slide.' });
             }
             try {
-              await fs.rename(file, dest);
+              await fs.rename(asset.entry, destination.entry);
             } catch (err) {
               if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
                 return json(res, 404, { error: 'asset not found' });
@@ -329,7 +357,11 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           if (!requestCheck.ok) {
             return json(res, requestCheck.status, { error: requestCheck.error });
           }
-          const remove = () => removeAsset(slideId, filename, file);
+          const remove = async () => {
+            const asset = await publicAsset(file);
+            if (!asset) return { status: 404, body: { error: 'asset not found' } };
+            return removeAsset(slideId, filename, asset.entry);
+          };
           const result = ctx.editorActionSourceRoot
             ? await withSlideLifecycleLock(ctx.slidesRoot, remove)
             : await remove();

@@ -15,7 +15,6 @@ import { createViteConfig } from './config.ts';
 import * as editorActions from './editor-actions.ts';
 import { editorSlideInstance, editorSourceRevision } from './editor-actions.ts';
 import * as fileLocks from './file-lock.ts';
-import { makeContext } from './routes/context.ts';
 
 const slideId = 'example';
 const initial = [
@@ -150,7 +149,6 @@ describe('lazy editor source and revisions', () => {
   });
 
   it('rejects equal or nested configured roots, including directory aliases', async () => {
-    const config = { userCwd: root, coreVersion: 'test', agentEnabled: false };
     await symlink(path.join(root, 'compiled'), path.join(root, 'alias'), 'dir');
     for (const [slidesDir, editorActionSourceDir] of [
       ['compiled', 'compiled'],
@@ -158,56 +156,59 @@ describe('lazy editor source and revisions', () => {
       ['authoring/compiled', 'authoring'],
       ['compiled', 'alias/new'],
     ]) {
-      expect(() => makeContext({ ...config, slidesDir, editorActionSourceDir })).toThrow(
-        'non-overlapping directories',
-      );
-    }
-    expect(
-      makeContext({
-        ...config,
-        slidesDir: 'compiled',
-        editorActionSourceDir: 'compiled-authoring',
-      }),
-    ).toHaveProperty('editorActionSourceRoot', path.join(root, 'compiled-authoring'));
-  });
-
-  it('requires public assets and themes to use directories separate from lazy editor source', async () => {
-    const config = {
-      userCwd: root,
-      coreVersion: 'test',
-      agentEnabled: false,
-      slidesDir: 'compiled',
-      editorActionSourceDir: 'authoring',
-    };
-    await symlink(path.dirname(authoring), path.join(root, 'public-alias'), 'dir');
-    for (const assetsDir of ['authoring', 'authoring/example', '.', 'public-alias']) {
-      expect(() => makeContext({ ...config, assetsDir })).toThrow(
-        'Lazy editor source and public assets must use non-overlapping directories.',
-      );
-    }
-    expect(makeContext({ ...config, assetsDir: 'assets' }).globalAssetsRoot).toBe(
-      path.join(root, 'assets'),
-    );
-    const casedAlias = path.join(root, 'AUTHORING');
-    const aliasesSameDirectory = await fs.stat(casedAlias).then(
-      () => true,
-      () => false,
-    );
-    if (aliasesSameDirectory) {
-      expect(() => makeContext({ ...config, assetsDir: casedAlias })).toThrow(
-        'Lazy editor source and public assets must use non-overlapping directories.',
-      );
+      await expect(
+        createViteConfig({ userCwd: root, config: { slidesDir }, editorActionSourceDir }),
+      ).rejects.toThrow('Lazy editor source and Vite output must use non-overlapping directories.');
     }
     await expect(
       createViteConfig({
         userCwd: root,
-        config: { slidesDir: 'compiled', themesDir: 'public-alias' },
-        mode: 'serve',
-        editorActionBroadcasts: true,
-        editorActionSourceDir: 'authoring',
+        config: { slidesDir: 'compiled' },
+        editorActionSourceDir: 'compiled-authoring',
       }),
-    ).rejects.toThrow('Lazy editor source and public themes must use non-overlapping directories.');
+    ).resolves.toHaveProperty('server.fs.deny');
   });
+
+  it.each([
+    ['serve', true],
+    ['serve', false],
+    ['build', false],
+  ] as const)(
+    'requires separate public assets and themes in %s mode with broadcasts set to %s',
+    async (mode, editorActionBroadcasts) => {
+      const opts = {
+        userCwd: root,
+        mode,
+        editorActionBroadcasts,
+        editorActionSourceDir: 'authoring',
+      };
+      await symlink(path.dirname(authoring), path.join(root, 'public-alias'), 'dir');
+      const assetRoots = ['authoring', 'authoring/example', '.', 'public-alias'];
+      if (
+        await fs.stat(path.join(root, 'AUTHORING')).then(
+          () => true,
+          () => false,
+        )
+      ) {
+        assetRoots.push('AUTHORING');
+      }
+      for (const assetsDir of assetRoots) {
+        await expect(
+          createViteConfig({ ...opts, config: { slidesDir: 'compiled', assetsDir } }),
+        ).rejects.toThrow(
+          'Lazy editor source and public assets must use non-overlapping directories.',
+        );
+      }
+      await expect(
+        createViteConfig({ ...opts, config: { slidesDir: 'compiled', themesDir: 'public-alias' } }),
+      ).rejects.toThrow(
+        'Lazy editor source and public themes must use non-overlapping directories.',
+      );
+      const config = await createViteConfig({ ...opts, config: { slidesDir: 'compiled' } });
+      expect(config.publicDir).toBe(false);
+      expect(config.server?.fs?.deny).toContainEqual(expect.stringContaining('/authoring/**'));
+    },
+  );
 
   it('only publishes on a qualifying document open by an authorized editor', async () => {
     const saved = await jsonRequest(

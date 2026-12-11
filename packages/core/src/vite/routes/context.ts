@@ -1,4 +1,3 @@
-import { lstatSync, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -6,6 +5,7 @@ import type { Connect } from 'vite';
 import type { EditorActionRelay } from '../../app/lib/editor-action-protocol.ts';
 import { foldersManifestPath } from '../../files/folders.ts';
 import type { EditorRequestAuthorizer } from '../../http/request-guard.ts';
+import type { ResolvePublicEditorPath } from '../editor-source-boundary.ts';
 
 export type ApiContext = {
   userCwd: string;
@@ -19,6 +19,7 @@ export type ApiContext = {
   editorActionSourceRoot?: string;
   editorActionRelay?: EditorActionRelay;
   authorizeEditorRequest?: EditorRequestAuthorizer;
+  resolvePublicEditorPath?: ResolvePublicEditorPath;
 };
 
 export type ApiPluginOptions = {
@@ -31,45 +32,8 @@ export type ApiPluginOptions = {
   editorActionSourceDir?: string;
   editorActionRelay?: EditorActionRelay;
   authorizeEditorRequest?: EditorRequestAuthorizer;
+  resolvePublicEditorPath?: ResolvePublicEditorPath;
 };
-
-export function canonicalDirectory(directory: string): string {
-  try {
-    return realpathSync.native(directory);
-  } catch (error) {
-    const parent = path.dirname(directory);
-    if (
-      parent === directory ||
-      (error as NodeJS.ErrnoException).code !== 'ENOENT' ||
-      lstatSync(directory, { throwIfNoEntry: false })?.isSymbolicLink()
-    ) {
-      throw error;
-    }
-    return path.join(canonicalDirectory(parent), path.basename(directory));
-  }
-}
-
-function containsDirectory(parent: string, child: string): boolean {
-  const relative = path.relative(parent, child);
-  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-}
-
-export function requireSeparateEditorDirectory(
-  editorSourceRoot: string,
-  publicRoot: string,
-  label: string,
-): void {
-  const authoring = canonicalDirectory(editorSourceRoot);
-  const published = canonicalDirectory(publicRoot);
-  if (
-    containsDirectory(editorSourceRoot, publicRoot) ||
-    containsDirectory(publicRoot, editorSourceRoot) ||
-    containsDirectory(authoring, published) ||
-    containsDirectory(published, authoring)
-  ) {
-    throw new Error(`Lazy editor source and ${label} must use non-overlapping directories.`);
-  }
-}
 
 export function makeContext(opts: ApiPluginOptions): ApiContext {
   const userCwd = opts.userCwd;
@@ -81,10 +45,6 @@ export function makeContext(opts: ApiPluginOptions): ApiContext {
   const editorActionSourceRoot = opts.editorActionSourceDir
     ? path.resolve(userCwd, opts.editorActionSourceDir)
     : undefined;
-  if (editorActionSourceRoot) {
-    requireSeparateEditorDirectory(editorActionSourceRoot, slidesRoot, 'Vite output');
-    requireSeparateEditorDirectory(editorActionSourceRoot, globalAssetsRoot, 'public assets');
-  }
   return {
     userCwd,
     slidesDir,
@@ -97,6 +57,7 @@ export function makeContext(opts: ApiPluginOptions): ApiContext {
     editorActionSourceRoot,
     editorActionRelay: opts.editorActionRelay,
     authorizeEditorRequest: opts.authorizeEditorRequest,
+    resolvePublicEditorPath: opts.resolvePublicEditorPath,
   };
 }
 

@@ -17,12 +17,12 @@ import { contentDigestPlugin } from './content-digest-plugin.ts';
 import { currentPlugin } from './current-plugin.ts';
 import { designPlugin } from './design-plugin.ts';
 import { editorAuthorizationPlugin } from './editor-authorization-plugin.ts';
+import { editorSourceBoundary } from './editor-source-boundary.ts';
 import { FS_DENY } from './fs-deny.ts';
 import { locTagsPlugin } from './loc-tags-plugin.ts';
 import { notesPlugin } from './notes-plugin.ts';
 import { loadUserConfig, type OpenSlideConfig, openSlidePlugin } from './open-slide-plugin.ts';
 import { publishedPreviewsPlugin } from './published-previews-plugin.ts';
-import { canonicalDirectory, requireSeparateEditorDirectory } from './routes/context.ts';
 import { serverInfoPlugin } from './server-info-plugin.ts';
 import { themesPlugin } from './themes-plugin.ts';
 
@@ -95,14 +95,14 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
   const editorActionSourceDir = editorActionBroadcasts ? opts.editorActionSourceDir : undefined;
   const protectedSource =
     opts.editorActionSourceDir && path.resolve(userCwd, opts.editorActionSourceDir);
-  if (editorActionSourceDir && protectedSource) {
-    requireSeparateEditorDirectory(protectedSource, themesAbs, 'public themes');
-  }
-  const authoringDeny = protectedSource
-    ? [...new Set([protectedSource, canonicalDirectory(protectedSource)])].map(
-        (directory) => `${fg.convertPathToPattern(directory)}/**`,
-      )
-    : [];
+  const sourceBoundary = protectedSource ? editorSourceBoundary(protectedSource) : undefined;
+  sourceBoundary?.requireSeparateDirectory(slidesAbs, 'Vite output');
+  sourceBoundary?.requireSeparateDirectory(assetsAbs, 'public assets');
+  sourceBoundary?.requireSeparateDirectory(themesAbs, 'public themes');
+  const resolvePublicEditorPath = sourceBoundary?.resolvePublicPath;
+  const authoringDeny =
+    sourceBoundary?.directories.map((directory) => `${fg.convertPathToPattern(directory)}/**`) ??
+    [];
   const editorActionRelay = editorActionBroadcasts ? opts.editorActionRelay : undefined;
   const slideEntry = new RegExp(
     `^${normalizePath(slidesAbs).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/[^/]+/index\\.[jt]sx?$`,
@@ -112,6 +112,7 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
     // A managed host addresses every tab from the server root.
     base: isManagedCore() ? '/' : (config.base ?? '/'),
     root: APP_ROOT,
+    publicDir: sourceBoundary ? false : undefined,
     configFile: false,
     envDir: userCwd,
     experimental: { bundledDev },
@@ -123,15 +124,15 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
     plugins: [
       // First, so its middleware sees every response the other plugins send.
       contentDigestPlugin(),
-      publishedPreviewsPlugin(path.join(slidesAbs, '.documents')),
+      publishedPreviewsPlugin(path.join(slidesAbs, '.documents'), resolvePublicEditorPath),
       locTagsPlugin({ userCwd, slidesDir, editorActionBroadcasts }),
       // Slide entries have their own HMR boundary because they export both pages and metadata.
       react(bundledDev ? { exclude: [/\/node_modules\//, slideEntry] } : undefined),
       tailwindcss(),
-      openSlidePlugin({ userCwd, config, coreVersion: CORE_VERSION }),
-      themesPlugin({ userCwd, config }),
+      openSlidePlugin({ userCwd, config, coreVersion: CORE_VERSION, resolvePublicEditorPath }),
+      themesPlugin({ userCwd, config, resolvePublicEditorPath }),
       ...(editorActionSourceDir ? [editorAuthorizationPlugin(opts.authorizeEditorRequest)] : []),
-      designPlugin({ userCwd, slidesDir, editorActionSourceDir }),
+      designPlugin({ userCwd, slidesDir, editorActionSourceDir, resolvePublicEditorPath }),
       apiPlugin({
         userCwd,
         slidesDir,
@@ -142,6 +143,7 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
         editorActionSourceDir,
         editorActionRelay,
         authorizeEditorRequest: opts.authorizeEditorRequest,
+        resolvePublicEditorPath,
       }),
       notesPlugin({
         userCwd,
@@ -150,6 +152,7 @@ export async function createViteConfig(opts: CreateViteConfigOptions): Promise<I
         editorActionSourceDir,
         editorActionRelay,
         authorizeEditorRequest: opts.authorizeEditorRequest,
+        resolvePublicEditorPath,
       }),
       currentPlugin({ userCwd, slidesDir }),
       serverInfoPlugin({ userCwd }),

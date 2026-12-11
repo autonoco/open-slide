@@ -9,6 +9,7 @@ import {
   type SlideDirectoryPublication,
 } from '../editing/slide-ops.ts';
 import { editorSlideInstance, editorSourceRevision } from './editor-actions.ts';
+import type { ResolvePublicEditorPath } from './editor-source-boundary.ts';
 import { withFileLock } from './file-lock.ts';
 import { readSlideSource } from './routes/context.ts';
 
@@ -44,7 +45,11 @@ function assignmentKeys(root: string, slideId: string, assignments: Record<strin
   );
 }
 
-export function slideSource(compiledRoot: string, authoringRoot?: string) {
+export function slideSource(
+  compiledRoot: string,
+  authoringRoot?: string,
+  resolvePublicEditorPath?: ResolvePublicEditorPath,
+) {
   const entry = (slideId: string) => resolveSlideEntry(authoringRoot ?? compiledRoot, slideId);
   const retiredRoot = path.join(compiledRoot, '.open-slide-retired');
   const publishedSlideId = (slideId: string) => existingDirectoryId(compiledRoot, slideId);
@@ -87,7 +92,9 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
 
   async function readPublished(slideId: string) {
     const file = resolveSlideEntry(compiledRoot, slideId);
-    return file ? await readSlideSource(file) : null;
+    if (!file) return null;
+    const publicFile = await (resolvePublicEditorPath?.(file) ?? file);
+    return publicFile ? readSlideSource(publicFile) : null;
   }
 
   async function retirePublished(slideId: string): Promise<void> {
