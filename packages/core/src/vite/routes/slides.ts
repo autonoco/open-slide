@@ -94,6 +94,25 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
     source.publishForResponse(server, slideId, content);
   const lifecycle = <T>(action: () => Promise<T>) => withSlideLifecycleLock(ctx.slidesRoot, action);
 
+  const editCurrentSlide = (
+    requestedId: string,
+    edit: (source: string) => SourceEdit,
+    validate: (slideId: string) => (source: string) => Promise<string | undefined>,
+  ) =>
+    source.withCurrentSlide(
+      requestedId,
+      async (slideId, file) => ({
+        slideId,
+        ...(await editSlideSource(file, edit, publish(slideId), validate(slideId))),
+      }),
+      (status) => ({
+        slideId: requestedId,
+        ok: false as const,
+        status,
+        error: status === 404 ? 'slide not found' : 'The slide was replaced. Reopen it to edit.',
+      }),
+    );
+
   const publication = source.publication(server.config.logger);
   const currentPageLayout =
     (slideId: string, visibleRevision: string | string[] | undefined) => async (saved: string) => {
@@ -139,8 +158,8 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (!requestCheck.ok) {
           return json(res, requestCheck.status, { error: requestCheck.error });
         }
-        const slideId = reorderMatch[1];
-        if (!SLIDE_ID_RE.test(slideId)) return json(res, 400, { error: 'invalid slideId' });
+        const requestedId = reorderMatch[1];
+        if (!SLIDE_ID_RE.test(requestedId)) return json(res, 400, { error: 'invalid slideId' });
 
         const body = (await readBody(req)) as { order?: unknown };
         if (!Array.isArray(body.order)) return json(res, 400, { error: 'invalid order' });
@@ -150,11 +169,8 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           order.push(v as number);
         }
 
-        const entry = source.entry(slideId);
-        if (!entry) return json(res, 400, { error: 'invalid slideId' });
-
-        const result = await editSlideSource(
-          entry,
+        const result = await editCurrentSlide(
+          requestedId,
           (source) => {
             const reordered = reorderDefaultExportPagesInSource(source, order);
             if (reordered === null) {
@@ -180,10 +196,10 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
               : aligned.source;
             return { ok: true, source: saved };
           },
-          publish(slideId),
-          currentPageLayout(slideId, req.headers['x-open-slide-page-layout']),
+          (slideId) => currentPageLayout(slideId, req.headers['x-open-slide-page-layout']),
         );
         if (!result.ok) return json(res, result.status, { error: result.error });
+        const { slideId } = result;
         const layout = pageLayoutOfSource(result.source);
         return json(res, 200, {
           ok: true,
@@ -197,10 +213,10 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
 
       const pageOpMatch = url.pathname.match(/^\/([^/]+)\/pages\/(\d+)(?:\/([a-z]+))?$/);
       if (pageOpMatch) {
-        const slideId = pageOpMatch[1];
+        const requestedId = pageOpMatch[1];
         const pageIndex = Number.parseInt(pageOpMatch[2], 10);
         const op = pageOpMatch[3];
-        if (!SLIDE_ID_RE.test(slideId)) return json(res, 400, { error: 'invalid slideId' });
+        if (!SLIDE_ID_RE.test(requestedId)) return json(res, 400, { error: 'invalid slideId' });
         if (!Number.isInteger(pageIndex) || pageIndex < 0)
           return json(res, 400, { error: 'invalid page index' });
 
@@ -213,11 +229,8 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           return json(res, requestCheck.status, { error: requestCheck.error });
         }
 
-        const entry = source.entry(slideId);
-        if (!entry) return json(res, 400, { error: 'invalid slideId' });
-
-        const result = await editSlideSource(
-          entry,
+        const result = await editCurrentSlide(
+          requestedId,
           (source) => {
             if (!isDelete) {
               const updated = isAdd
@@ -252,10 +265,10 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             }
             return { ok: true, source: markPageOrder(aligned.source, randomUUID()) };
           },
-          publish(slideId),
-          currentPageLayout(slideId, req.headers['x-open-slide-page-layout']),
+          (slideId) => currentPageLayout(slideId, req.headers['x-open-slide-page-layout']),
         );
         if (!result.ok) return json(res, result.status, { error: result.error });
+        const { slideId } = result;
         const layout = pageLayoutOfSource(result.source);
         return json(res, 200, {
           ok: true,
@@ -282,37 +295,51 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           return json(res, 400, { error: 'invalid newId' });
         }
 
-        const duplicated = await lifecycle(async () => {
-          const slideId = (await source.publishedSlideId(requestedId)) ?? requestedId;
-          const entry = source.entry(slideId);
-          if (!entry) return { ok: false as const, status: 400, error: 'invalid slideId' };
-          return withFileLock(entry, async () => {
-            const authoring = ctx.editorActionSourceRoot ? await readSlideSource(entry) : undefined;
-            if (authoring === null)
-              return { ok: false as const, status: 404, error: 'slide not found' };
-            const result = await duplicateSlideDir(
-              ctx.slidesRoot,
-              slideId,
-              newId,
-              authoring,
-              publication,
-            );
-            if (result.ok) {
+        const duplicated = await source.withCurrentSlide(
+          requestedId,
+          (slideId, entry) =>
+            withFileLock(entry, async () => {
+              const authoring = ctx.editorActionSourceRoot
+                ? await readSlideSource(entry)
+                : undefined;
+              if (authoring === null)
+                return { ok: false as const, status: 404, error: 'slide not found' };
               const manifest = await readManifest(ctx.manifestPath);
               const assignmentKey = Object.hasOwn(manifest.assignments, slideId)
                 ? slideId
                 : source.publishedAssignmentKeys(slideId, manifest.assignments)[0];
               const folderId = assignmentKey && manifest.assignments[assignmentKey];
-              if (folderId) {
+              const result = await duplicateSlideDir(
+                ctx.slidesRoot,
+                slideId,
+                newId,
+                authoring,
+                publication,
+              );
+              if (result.ok && folderId) {
                 manifest.assignments[result.slideId] = folderId;
-                await writeManifest(ctx.manifestPath, manifest);
+                try {
+                  await writeManifest(ctx.manifestPath, manifest);
+                } catch (error) {
+                  server.config.logger.error(
+                    `[open-slide] Created ${result.slideId}, but could not assign its folder: ${String(error)}`,
+                  );
+                  return { ...result, folderAssignmentFailed: true };
+                }
               }
-            }
-            return result;
-          });
-        });
+              return result;
+            }),
+          (status) => ({
+            ok: false as const,
+            status,
+            error:
+              status === 404
+                ? 'slide not found'
+                : 'The slide was replaced. Reopen it to duplicate.',
+          }),
+        );
         if (!duplicated.ok) return json(res, duplicated.status, { error: duplicated.error });
-        return json(res, 200, { ok: true, slideId: duplicated.slideId });
+        return json(res, 200, duplicated);
       }
 
       const publishMatch = url.pathname.match(/^\/([a-z0-9_-]+)\/publish$/i);
@@ -324,22 +351,25 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           return json(res, 400, { error: 'missing publication revision' });
         }
         const revision = body.revision;
-        const slideId = publishMatch[1];
-        const entry = source.entry(slideId);
-        if (!entry) return json(res, 400, { error: 'invalid slideId' });
-        return await lifecycle(() =>
-          withFileLock(entry, async () => {
-            const saved = await readSlideSource(entry);
-            if (saved === null) return json(res, 404, { error: 'slide not found' });
-            if (revision !== source.revision(slideId, saved)) {
-              return json(res, 409, { error: 'The saved slide revision has changed.' });
-            }
-            const result = await source.publishForResponse(server, slideId, saved);
-            if (result.published === false) {
-              return json(res, 503, { error: 'The saved slide could not be published.' });
-            }
-            return json(res, 200, { ok: true, ...result });
-          }),
+        return await source.withCurrentSlide(
+          publishMatch[1],
+          (slideId, entry) =>
+            withFileLock(entry, async () => {
+              const saved = await readSlideSource(entry);
+              if (saved === null) return json(res, 404, { error: 'slide not found' });
+              if (revision !== source.revision(slideId, saved)) {
+                return json(res, 409, { error: 'The saved slide revision has changed.' });
+              }
+              const result = await source.publishForResponse(server, slideId, saved);
+              if (result.published === false) {
+                return json(res, 503, { error: 'The saved slide could not be published.' });
+              }
+              return json(res, 200, { ok: true, ...result });
+            }),
+          (status) =>
+            json(res, status, {
+              error: status === 404 ? 'slide not found' : 'The saved slide revision has changed.',
+            }),
         );
       }
 
@@ -446,11 +476,8 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         const name = validateSlideName(body.name);
         if (!name) return json(res, 400, { error: 'invalid name' });
 
-        const entry = source.entry(slideId);
-        if (!entry) return json(res, 400, { error: 'invalid slideId' });
-
-        const result = await editSlideSource(
-          entry,
+        const result = await editCurrentSlide(
+          slideId,
           (source) => {
             const updated = updateMetaTitleInSource(source, name);
             if (updated === null) {
@@ -462,9 +489,9 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             }
             return { ok: true, source: updated };
           },
-          publish(slideId),
-          async () => {
-            if (publication && (await source.hasRetired(slideId))) return 'The slide is offline.';
+          (canonicalId) => async () => {
+            if (publication && (await source.hasRetired(canonicalId)))
+              return 'The slide is offline.';
           },
         );
         if (!result.ok) return json(res, result.status, { error: result.error });
@@ -474,7 +501,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (result.publication.published !== false) server.ws.send({ type: 'full-reload' });
         return json(res, 200, {
           ok: true,
-          slideId,
+          slideId: result.slideId,
           name,
           ...result.publication,
         });
@@ -492,37 +519,58 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           const retirementIdentity =
             deletionId === slideId ? {} : { retirementSlideId: deletionId };
           return withFileLock(entry, async () => {
-            let retirementRevision: string | undefined;
-            const liveManifest = publication ? undefined : await readManifest(ctx.manifestPath);
-            const liveAssignmentKeys =
-              liveManifest && source.publishedAssignmentKeys(deletionId, liveManifest.assignments);
-            if (publication && ctx.editorActionSourceRoot) {
-              const retryRevision = url.searchParams.get('retirement');
-              if (retryRevision !== null) {
-                const live = await pathExists(path.join(ctx.slidesRoot, deletionId, 'index.tsx'));
-                if (live || source.retiredRevision(deletionId) !== retryRevision) {
-                  return json(res, 409, { error: 'This slide has no pending deletion.' });
+            if (!publication || !ctx.editorActionSourceRoot) {
+              // Resolve and clear aliases while the original directory still exists.
+              const manifest = await readManifest(ctx.manifestPath);
+              const assignmentKeys = source.publishedAssignmentKeys(
+                deletionId,
+                manifest.assignments,
+              );
+              const assignments = { ...manifest.assignments };
+              if (assignmentKeys.length) {
+                for (const id of assignmentKeys) delete assignments[id];
+                await writeManifest(ctx.manifestPath, { ...manifest, assignments });
+              }
+              try {
+                await fs.rm(path.dirname(entry), { recursive: true, force: true });
+              } catch (error) {
+                if (assignmentKeys.length) {
+                  try {
+                    if (await pathExists(entry)) await writeManifest(ctx.manifestPath, manifest);
+                  } catch (restoreError) {
+                    server.config.logger.error(
+                      `[open-slide] Could not restore the folder assignment for ${deletionId}: ${String(restoreError)}`,
+                    );
+                  }
                 }
+                throw error;
               }
-              // Keep local assets recoverable until deletion of the authoring copy succeeds.
-              await source.retirePublished(deletionId);
-              retirementRevision = source.retiredRevision(deletionId);
-              if (!(await rmSlideDir(ctx.editorActionSourceRoot, deletionId))) {
-                return json(res, 503, {
-                  error: 'The slide is offline, but its saved files remain. Retry deletion.',
-                  retirementPending: true,
-                  ...retirementIdentity,
-                  retirementRevision,
-                });
+              return json(res, 200, { ok: true });
+            }
+            const retryRevision = url.searchParams.get('retirement');
+            if (retryRevision !== null) {
+              const live = await pathExists(path.join(ctx.slidesRoot, deletionId, 'index.tsx'));
+              if (live || source.retiredRevision(deletionId) !== retryRevision) {
+                return json(res, 409, { error: 'This slide has no pending deletion.' });
               }
-            } else if (!(await rmSlideDir(ctx.slidesRoot, deletionId))) {
-              return json(res, 404, { error: 'slide not found' });
+            }
+            // Keep local assets recoverable until deletion of the authoring copy succeeds.
+            await source.retirePublished(deletionId);
+            const retirementRevision = source.retiredRevision(deletionId);
+            if (!(await rmSlideDir(ctx.editorActionSourceRoot, deletionId))) {
+              return json(res, 503, {
+                error: 'The slide is offline, but its saved files remain. Retry deletion.',
+                retirementPending: true,
+                ...retirementIdentity,
+                retirementRevision,
+              });
             }
             try {
-              const manifest = liveManifest ?? (await readManifest(ctx.manifestPath));
-              const assignmentKeys =
-                liveAssignmentKeys ??
-                source.retirementAssignmentKeys(deletionId, manifest.assignments);
+              const manifest = await readManifest(ctx.manifestPath);
+              const assignmentKeys = source.retirementAssignmentKeys(
+                deletionId,
+                manifest.assignments,
+              );
               for (const id of assignmentKeys) {
                 delete manifest.assignments[id];
               }
@@ -539,20 +587,18 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
                 retirementRevision,
               });
             }
-            if (publication) {
-              try {
-                await source.removeRetired(deletionId);
-              } catch (error) {
-                server.config.logger.warn(
-                  `[open-slide] Could not remove retired files for ${deletionId}: ${String(error)}`,
-                );
-                return json(res, 200, {
-                  ok: true,
-                  cleanupPending: true,
-                  ...retirementIdentity,
-                  retirementRevision,
-                });
-              }
+            try {
+              await source.removeRetired(deletionId);
+            } catch (error) {
+              server.config.logger.warn(
+                `[open-slide] Could not remove retired files for ${deletionId}: ${String(error)}`,
+              );
+              return json(res, 200, {
+                ok: true,
+                cleanupPending: true,
+                ...retirementIdentity,
+                retirementRevision,
+              });
             }
             return json(res, 200, { ok: true });
           });

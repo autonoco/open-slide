@@ -74,12 +74,15 @@ async function patchSlideName(slideId: string, name: string): Promise<void> {
 }
 
 async function duplicateSlideReq(slideId: string, newId?: string): Promise<string> {
-  const body = await requestJson<{ slideId?: unknown }>(
+  const body = await requestJson<{ slideId?: unknown; folderAssignmentFailed?: boolean }>(
     'POST',
     `/__slides/${slideId}/duplicate`,
     newId === undefined ? undefined : { newId },
   );
   if (typeof body.slideId !== 'string') throw new Error('duplicate response missing slideId');
+  if (body.folderAssignmentFailed) {
+    toast.warning(`Created ${body.slideId} without its folder. Move it from All slides.`);
+  }
   return body.slideId;
 }
 
@@ -391,7 +394,9 @@ export function useFolders(): UseFoldersResult {
   const duplicateSlide = useCallback(
     async (slideId: string, newId?: string) => {
       const duplicatedId = await duplicateSlideReq(slideId, newId);
-      await refresh();
+      await refresh().catch(() =>
+        toast.warning('The copy was saved. Reload to refresh the folders.'),
+      );
       return duplicatedId;
     },
     [refresh],

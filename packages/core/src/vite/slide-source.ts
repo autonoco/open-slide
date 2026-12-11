@@ -52,6 +52,22 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
   const revision = (slideId: string, content: string) =>
     editorSourceRevision(content, editorSlideInstance(compiledRoot, slideId));
 
+  function withCurrentSlide<T>(
+    requestedId: string,
+    edit: (slideId: string, file: string) => Promise<T>,
+    unavailable: (status: 404 | 409) => T,
+  ): Promise<T> {
+    // Capture the directory identity before waiting for an active deletion.
+    const instance = editorSlideInstance(compiledRoot, requestedId);
+    return withSlideLifecycleLock(compiledRoot, async () => {
+      const slideId = await publishedSlideId(requestedId);
+      const file = slideId && entry(slideId);
+      if (!slideId || !file) return unavailable(404);
+      if (editorSlideInstance(compiledRoot, slideId) !== instance) return unavailable(409);
+      return edit(slideId, file);
+    });
+  }
+
   async function deletionSlideId(slideId: string) {
     return (
       (await publishedSlideId(slideId)) ??
@@ -292,6 +308,7 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
   return {
     entry,
     revision,
+    withCurrentSlide,
     publishedSlideId,
     retiredSlideId,
     deletionSlideId,

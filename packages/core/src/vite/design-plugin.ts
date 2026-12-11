@@ -7,7 +7,7 @@ import { jsString } from '../editing/edit-ops.ts';
 import { validateMutationRequest } from '../http/request-guard.ts';
 import { withFileLock } from './file-lock.ts';
 import { json, readBody, readSlideSource } from './routes/context.ts';
-import { slideSource, withSlideLifecycleLock } from './slide-source.ts';
+import { slideSource } from './slide-source.ts';
 
 // Reading tolerates a slide mid-edit; writing splices by AST offset, so a
 // best-guess tree recovered from a syntax error must not reach the file.
@@ -389,34 +389,43 @@ export function designPlugin(opts: DesignPluginOptions): Plugin {
             if (!reset && (!body?.patch || typeof body.patch !== 'object')) {
               return json(res, 400, { error: 'missing patch object' });
             }
-            return await withSlideLifecycleLock(slidesRoot, () =>
-              withFileLock(file, async () => {
-                if (authoringRoot && (await slides.hasRetired(slideId))) {
-                  return json(res, 404, { error: 'slide not found' });
-                }
-                const source = await readSlideSource(file);
-                if (source === null) return json(res, 404, { error: 'slide not found' });
-                let design = defaultDesign;
-                if (body?.patch) {
-                  const parsed = parseSlideDesign(source);
-                  if (!parsed.ok && parsed.exists) return json(res, 422, { error: parsed.error });
-                  design = mergeDesign(parsed.ok ? parsed.design : defaultDesign, body.patch);
-                }
-                const written = applyDesignWrite(source, design);
-                if (!written.ok) return json(res, written.status, { error: written.error });
-                if (written.source !== source) await fs.writeFile(file, written.source, 'utf8');
-                const publication = await slides.publishForResponse(
-                  server,
-                  slideId,
-                  written.source,
-                );
-                return json(res, 200, {
-                  ok: true,
-                  design,
-                  ...(reset ? {} : { created: written.created }),
-                  ...publication,
-                });
-              }),
+            return await slides.withCurrentSlide(
+              slideId,
+              (slideId, file) =>
+                withFileLock(file, async () => {
+                  if (authoringRoot && (await slides.hasRetired(slideId))) {
+                    return json(res, 404, { error: 'slide not found' });
+                  }
+                  const source = await readSlideSource(file);
+                  if (source === null) return json(res, 404, { error: 'slide not found' });
+                  let design = defaultDesign;
+                  if (body?.patch) {
+                    const parsed = parseSlideDesign(source);
+                    if (!parsed.ok && parsed.exists) return json(res, 422, { error: parsed.error });
+                    design = mergeDesign(parsed.ok ? parsed.design : defaultDesign, body.patch);
+                  }
+                  const written = applyDesignWrite(source, design);
+                  if (!written.ok) return json(res, written.status, { error: written.error });
+                  if (written.source !== source) await fs.writeFile(file, written.source, 'utf8');
+                  const publication = await slides.publishForResponse(
+                    server,
+                    slideId,
+                    written.source,
+                  );
+                  return json(res, 200, {
+                    ok: true,
+                    design,
+                    ...(reset ? {} : { created: written.created }),
+                    ...publication,
+                  });
+                }),
+              (status) =>
+                json(res, status, {
+                  error:
+                    status === 404
+                      ? 'slide not found'
+                      : 'The slide was replaced. Reopen it to edit the design.',
+                }),
             );
           }
 
