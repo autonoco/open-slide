@@ -88,12 +88,12 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
     return false;
   }
 
-  async function removeAsset(scope: string, filename: string, file: string) {
+  async function removeAsset(scope: string, filename: string, file: string, entry: string) {
     if (await isAssetImported(scope, filename, file)) {
       return { status: 409, body: { error: 'The asset is still imported by a slide.' } };
     }
     try {
-      await fs.unlink(file);
+      await fs.unlink(entry);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         return { status: 404, body: { error: 'asset not found' } };
@@ -133,13 +133,22 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
           if (!hasAssetImport(source, matches)) continue;
           const count = findAssetUsages(source, matches);
-          let manual = !applyRevertAsset(source, matches).ok;
-          const draft = editor && slides.entry(slideId);
-          if (!manual && draft) {
-            const saved = await withFileLock(draft, () => readSlideSource(draft));
-            manual = saved === null || !applyRevertAsset(saved, matches).ok;
-          }
+          const manual = !applyRevertAsset(source, matches).ok;
           usages.push({ slideId, count, ...(manual ? { manual: true } : {}) });
+        }
+        if (editor) {
+          const pending = new Map(usages.map((usage) => [usage.slideId, usage]));
+          for await (const { slideId, source } of sources(scope)) {
+            const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
+            const usage = pending.get(slideId);
+            if (usage) {
+              if (!usage.manual && !applyRevertAsset(source, matches).ok) usage.manual = true;
+              pending.delete(slideId);
+            } else if (hasAssetImport(source, matches)) {
+              usages.push({ slideId, count: 0, manual: true });
+            }
+          }
+          for (const usage of pending.values()) usage.manual = true;
         }
         const totalCount = usages.reduce((total, { count }) => total + count, 0);
         return json(res, 200, { usages, totalCount });
@@ -360,7 +369,7 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           const remove = async () => {
             const asset = await publicAsset(file);
             if (!asset) return { status: 404, body: { error: 'asset not found' } };
-            return removeAsset(slideId, filename, asset.entry);
+            return removeAsset(slideId, filename, file, asset.entry);
           };
           const result = ctx.editorActionSourceRoot
             ? await withSlideLifecycleLock(ctx.slidesRoot, remove)

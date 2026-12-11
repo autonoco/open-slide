@@ -615,6 +615,20 @@ export function AssetView({ slideId }: Props) {
             const { asset: target, usages } = confirmDelete;
             if (!usages || usages.some((usage) => usage.manual)) return;
             setPendingDelete(null);
+            try {
+              const latest = await listAssetUsages(confirmDelete.scope, target.name);
+              const confirmed = new Map(usages.map((usage) => [usage.slideId, usage.count]));
+              if (
+                latest.length !== usages.length ||
+                latest.some((usage) => usage.manual || confirmed.get(usage.slideId) !== usage.count)
+              ) {
+                setPendingDelete((current) => current ?? { ...confirmDelete, usages: latest });
+                return;
+              }
+            } catch (error) {
+              toast.error(String(error));
+              return;
+            }
             const assetPath =
               scope === 'global' ? `@assets/${target.name}` : `./assets/${target.name}`;
             for (const u of usages) {

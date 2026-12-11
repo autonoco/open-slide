@@ -677,8 +677,14 @@ describe('lazy editor source and revisions', () => {
       await expect(listing.json()).resolves.toMatchObject({
         assets: [{ name: 'saved.png', unused: true }],
       });
+      authorizeEditor.mockResolvedValueOnce(false);
       const usages = await fetch(new URL(`${assetRoute}/saved.png/usages`, origin));
       await expect(usages.json()).resolves.toEqual({ usages: [], totalCount: 0 });
+      const editorUsages = await fetch(new URL(`${assetRoute}/saved.png/usages`, origin));
+      await expect(editorUsages.json()).resolves.toEqual({
+        usages: [{ slideId, count: 0, manual: true }],
+        totalCount: 0,
+      });
       const deletion = await fetch(new URL(`${assetRoute}/saved.png`, origin), {
         method: 'DELETE',
       });
@@ -734,6 +740,26 @@ describe('lazy editor source and revisions', () => {
     await expect(readFile(assetFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('preserves imported assets stored in a linked public directory', async () => {
+    const directory = path.join(root, 'shared-assets');
+    await mkdir(directory);
+    await symlink(directory, path.join(root, 'assets'), 'dir');
+    const file = path.join(directory, 'photo.png');
+    await writeFile(file, 'image');
+    await writeFile(
+      authoring,
+      "import photo from '@assets/photo.png';\nexport default [() => <img src={photo} />];",
+    );
+    const asset = new URL('/__assets/@global/photo.png', origin);
+    const blocked = await fetch(asset, { method: 'DELETE' });
+    expect(blocked.status).toBe(409);
+    expect(await readFile(file, 'utf8')).toBe('image');
+    await writeFile(authoring, initial);
+    const removed = await fetch(asset, { method: 'DELETE' });
+    expect(removed.status).toBe(200);
+    await expect(readFile(file, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('reports draft asset-revert constraints only to an authorized editor', async () => {
     const dir = path.join(root, 'assets');
     await mkdir(dir);
@@ -747,13 +773,21 @@ describe('lazy editor source and revisions', () => {
       "import Icon from '@assets/icon.svg';\nexport default [() => <Icon />];",
     );
     const usages = () => fetch(new URL('/__assets/@global/icon.svg/usages', origin));
+    const privateFile = await writeFixture('authoring', 'draft-only');
+    await writeFile(
+      privateFile,
+      "import Icon from '@assets/icon.svg';\nexport default [() => <img src={Icon} />];",
+    );
     authorizeEditor.mockResolvedValueOnce(false);
     await expect((await usages()).json()).resolves.toEqual({
       usages: [{ slideId, count: 1 }],
       totalCount: 1,
     });
     await expect((await usages()).json()).resolves.toEqual({
-      usages: [{ slideId, count: 1, manual: true }],
+      usages: [
+        { slideId, count: 1, manual: true },
+        { slideId: 'draft-only', count: 0, manual: true },
+      ],
       totalCount: 1,
     });
   });
