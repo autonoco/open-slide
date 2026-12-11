@@ -230,6 +230,8 @@ function movePages(slideId: string, order: number[]) {
   };
 }
 
+export class PageChangeRejected extends Error {}
+
 export type NotesPageChange = {
   order: number[];
   // Resolves to the server's page-list fingerprint after the change.
@@ -270,8 +272,10 @@ export async function changeNotesPages(
     try {
       after = await next.apply();
     } catch (err) {
-      after = await fetchLayout(slideId).catch(() => before);
-      if (after === before) {
+      if (!(err instanceof PageChangeRejected)) {
+        after = await fetchLayout(slideId).catch(() => before);
+      }
+      if (after === undefined || after === before) {
         moved.rollback();
         next.revert();
         throw err;

@@ -116,7 +116,7 @@ import {
   type PptxExportProgress,
 } from '../lib/export-pptx';
 import { compiledEditorRevision } from '../lib/inspector/use-editor';
-import { changeNotesPages } from '../lib/inspector/use-notes';
+import { changeNotesPages, PageChangeRejected } from '../lib/inspector/use-notes';
 import type { SlideModule } from '../lib/sdk';
 import { embedCode, embedUrl } from '../lib/share-links';
 import { getPageError, usePageErrorsVersion } from '../lib/slide-errors';
@@ -352,7 +352,11 @@ export function Slide() {
               layout?: string;
               published?: boolean;
             };
-            if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+            if (!res.ok) {
+              const message = body.error ?? `HTTP ${res.status}`;
+              if (res.status >= 400 && res.status < 500) throw new PageChangeRejected(message);
+              throw new Error(message);
+            }
             if (body.published === false && routedRef.current === slideId) {
               window.location.reload();
             }

@@ -44,7 +44,7 @@ function editSlideSource(
   entry: string,
   edit: (source: string) => SourceEdit,
   publish: (source: string) => Promise<boolean>,
-  validate?: (source: string) => Promise<boolean>,
+  validate?: (source: string) => Promise<string | undefined>,
 ): Promise<SavedSourceEdit | Extract<SourceEdit, { ok: false }>> {
   return withFileLock(entry, async () => {
     let source: string;
@@ -53,13 +53,8 @@ function editSlideSource(
     } catch {
       return { ok: false, status: 404, error: 'slide not found' };
     }
-    if (validate && !(await validate(source))) {
-      return {
-        ok: false,
-        status: 409,
-        error: 'The page layout changed. Reload the slide before editing its pages.',
-      };
-    }
+    const conflict = await validate?.(source);
+    if (conflict) return { ok: false, status: 409, error: conflict };
     const result = edit(source);
     if (!result.ok) return result;
     if (result.source !== source) await fs.writeFile(entry, result.source, 'utf8');
@@ -88,17 +83,21 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
   const lifecycle = <T>(action: () => Promise<T>) => withSlideLifecycleLock(ctx.slidesRoot, action);
 
   const publication = source.publication(server.config.logger);
-  const currentPageLayout = (slideId: string, visibleRevision: string | string[] | undefined) =>
-    publication
-      ? async (saved: string) => {
-          const served = await source.readPublished(slideId);
-          return (
-            served !== null &&
-            pageLayoutOfSource(saved) === pageLayoutOfSource(served) &&
-            (visibleRevision === undefined || visibleRevision === editorSourceRevision(served))
-          );
+  const currentPageLayout =
+    (slideId: string, visibleRevision: string | string[] | undefined) => async (saved: string) => {
+      const stale = 'The page layout changed. Reload the slide before editing its pages.';
+      const served = publication ? await source.readPublished(slideId) : saved;
+      if (served === null) return 'The published slide is unavailable.';
+      if (pageLayoutOfSource(saved) !== pageLayoutOfSource(served)) {
+        if (!(await source.publishSaved(server, slideId, saved))) {
+          return 'The saved pages could not be published. Reopen the slide after publication is restored.';
         }
-      : undefined;
+        return stale;
+      }
+      if (visibleRevision !== undefined && visibleRevision !== editorSourceRevision(served)) {
+        return stale;
+      }
+    };
 
   server.middlewares.use('/__slides', async (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://local');

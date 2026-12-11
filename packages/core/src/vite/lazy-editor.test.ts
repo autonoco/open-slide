@@ -732,6 +732,12 @@ describe('lazy editor source and revisions', () => {
     } finally {
       spy.mockRestore();
     }
+    const saved = await readFile(authoring, 'utf8');
+    const recovering = await jsonRequest('/__slides/example/pages/0', {}, 'DELETE');
+    expect(recovering.status).toBe(409);
+    expect(await readFile(authoring, 'utf8')).toBe(saved);
+    expect(await readFile(compiled, 'utf8')).toBe(saved);
+    expect((await jsonRequest('/__slides/example/pages/0', {}, 'DELETE')).ok).toBe(true);
   });
 
   it('reports retired files separately and retries cleanup without deleting a live slide', async () => {
