@@ -457,7 +457,7 @@ export const zhCN: Locale = {
     deleteAssetTitle: '删除素材',
     deleteAssetDescription: '要删除 {name} 吗?幻灯片中引用此文件的导入将失效。',
     deleteAssetInUseDescription: '{name} 在 {slides} 个幻灯片中被使用了 {count} 次。',
-    deleteAssetManualHint: '删除此文件前，请先从所列幻灯片中移除对此资源的导入。',
+    deleteAssetManualHint: '删除此文件前，请在所列幻灯片中移除或替换对此资源的引用和导入。',
     deleteAssetInUseHint: '删除后这些使用处会自动还原为图片占位符。',
     deleteAndRevert: '删除并还原',
     toastRevertFailed: '无法还原 {slideId} 中的使用',

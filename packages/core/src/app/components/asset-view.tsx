@@ -620,7 +620,7 @@ export function AssetView({ slideId }: Props) {
             for (const u of usages) {
               const rev = await revertAssetUsage(u.slideId, assetPath);
               if (!rev.ok) {
-                toast.error(format(t.asset.toastRevertFailed, { slideId: u.slideId }));
+                toast.error(rev.error ?? format(t.asset.toastRevertFailed, { slideId: u.slideId }));
                 return;
               }
             }

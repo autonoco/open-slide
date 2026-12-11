@@ -17,10 +17,17 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
 
   async function retirePublished(slideId: string): Promise<void> {
     await fs.mkdir(retiredRoot, { recursive: true });
+    const live = path.join(compiledRoot, slideId);
+    const retired = path.join(retiredRoot, slideId);
     try {
-      await fs.rename(path.join(compiledRoot, slideId), path.join(retiredRoot, slideId));
+      await fs.rename(live, retired);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST' || code === 'ENOTEMPTY') {
+        await fs.rename(live, path.join(retired, `.recreated-${randomUUID()}`));
+      } else if (code !== 'ENOENT') {
+        throw error;
+      }
     }
   }
 
@@ -28,7 +35,7 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     return fs.rm(path.join(retiredRoot, slideId), { recursive: true, force: true });
   }
 
-  async function publish(slideId: string, source: string) {
+  async function publish(server: ViteDevServer, slideId: string, source: string) {
     if (!authoringRoot) return true;
     const compiled = resolveSlideEntry(compiledRoot, slideId);
     if (!compiled) return false;
@@ -39,15 +46,16 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     try {
       await fs.writeFile(temp, source, 'utf8');
       await fs.rename(temp, compiled);
+      server.moduleGraph.onFileChange(compiled);
       return true;
     } finally {
-      await fs.rm(temp, { force: true });
+      await cleanup(server.config.logger, temp, false);
     }
   }
 
   async function publishSaved(server: ViteDevServer, slideId: string, source: string) {
     try {
-      return await publish(slideId, source);
+      return await publish(server, slideId, source);
     } catch (error) {
       server.config.logger.error(
         `[open-slide] Saved slide ${slideId}, but could not refresh Vite's copy: ${String(error)}`,

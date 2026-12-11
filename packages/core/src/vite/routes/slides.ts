@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import type { ViteDevServer } from 'vite';
 import { addPageInSource, duplicatePageInSource } from '../../editing/page-ops.ts';
 import {
@@ -35,13 +36,14 @@ import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
 
 type DuplicateSlideBody = { newId?: unknown };
 type SourceEdit = { ok: true; source: string } | { ok: false; status: number; error: string };
+type SavedSourceEdit = Extract<SourceEdit, { ok: true }> & { published: boolean };
 
 // Shares the notes lock so a notes save can't land between this read and write.
 function editSlideSource(
   entry: string,
   edit: (source: string) => SourceEdit,
   publish: (source: string) => Promise<boolean>,
-): Promise<SourceEdit> {
+): Promise<SavedSourceEdit | Extract<SourceEdit, { ok: false }>> {
   return withFileLock(entry, async () => {
     let source: string;
     try {
@@ -50,11 +52,10 @@ function editSlideSource(
       return { ok: false, status: 404, error: 'slide not found' };
     }
     const result = edit(source);
-    if (result.ok && result.source !== source) {
-      await fs.writeFile(entry, result.source, 'utf8');
-      await publish(result.source);
-    }
-    return result;
+    if (!result.ok) return result;
+    if (result.source === source) return { ...result, published: true };
+    await fs.writeFile(entry, result.source, 'utf8');
+    return { ...result, published: await publish(result.source) };
   });
 }
 type SlidePatchBody = { name?: unknown };
@@ -148,6 +149,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           slideId,
           order,
           layout: pageLayoutOfSource(result.source),
+          ...(result.published ? {} : { published: false }),
         });
       }
 
@@ -215,6 +217,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           slideId,
           index: pageIndex,
           layout: pageLayoutOfSource(result.source),
+          ...(result.published ? {} : { published: false }),
         });
       }
 
@@ -262,6 +265,31 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         return json(res, 200, { ok: true, slideId: duplicated.slideId });
       }
 
+      const retiredMatch = url.pathname.match(/^\/([a-z0-9_-]+)\/retired$/i);
+      if (retiredMatch && method === 'DELETE' && publication) {
+        const requestCheck = validateMutationRequest(req);
+        if (!requestCheck.ok) return json(res, requestCheck.status, { error: requestCheck.error });
+        const slideId = retiredMatch[1];
+        const entry = source.entry(slideId);
+        if (!entry) return json(res, 400, { error: 'invalid slideId' });
+        return await lifecycle(() =>
+          withFileLock(entry, async () => {
+            for (const dir of [path.dirname(entry), path.join(ctx.slidesRoot, slideId)]) {
+              try {
+                await fs.lstat(dir);
+                return json(res, 409, {
+                  error: 'Finish deleting the slide before cleaning up its files.',
+                });
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+              }
+            }
+            await source.removeRetired(slideId);
+            return json(res, 200, { ok: true });
+          }),
+        );
+      }
+
       const idMatch = url.pathname.match(/^\/([^/]+)$/);
       if (!idMatch) return next();
       const slideId = idMatch[1];
@@ -298,8 +326,13 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         // The TSX edit lands through Vite's normal HMR pipeline, but the
         // React state holding `slide.meta` in the editor won't re-fetch on
         // its own — tell every client to refresh so the new title shows up.
-        server.ws.send({ type: 'full-reload' });
-        return json(res, 200, { ok: true, slideId, name });
+        if (result.published) server.ws.send({ type: 'full-reload' });
+        return json(res, 200, {
+          ok: true,
+          slideId,
+          name,
+          ...(result.published ? {} : { published: false }),
+        });
       }
 
       if (method === 'DELETE') {
@@ -309,24 +342,36 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         }
         const entry = source.entry(slideId);
         if (!entry) return json(res, 400, { error: 'invalid slideId' });
-        const removed = await lifecycle(() =>
+        return await lifecycle(() =>
           withFileLock(entry, async () => {
             if (publication && ctx.editorActionSourceRoot) {
               // Keep local assets recoverable until deletion of the authoring copy succeeds.
               await source.retirePublished(slideId);
-              if (!(await rmSlideDir(ctx.editorActionSourceRoot, slideId))) return false;
+              if (!(await rmSlideDir(ctx.editorActionSourceRoot, slideId))) {
+                return json(res, 503, {
+                  error: 'The slide is offline, but its saved files remain. Retry deletion.',
+                  retirementPending: true,
+                });
+              }
             } else if (!(await rmSlideDir(ctx.slidesRoot, slideId))) {
-              return false;
+              return json(res, 404, { error: 'slide not found' });
             }
             const manifest = await readManifest(ctx.manifestPath);
             delete manifest.assignments[slideId];
             await writeManifest(ctx.manifestPath, manifest);
-            if (publication) await source.removeRetired(slideId);
-            return true;
+            if (publication) {
+              try {
+                await source.removeRetired(slideId);
+              } catch (error) {
+                server.config.logger.warn(
+                  `[open-slide] Could not remove retired files for ${slideId}: ${String(error)}`,
+                );
+                return json(res, 200, { ok: true, cleanupPending: true });
+              }
+            }
+            return json(res, 200, { ok: true });
           }),
         );
-        if (!removed) return json(res, 404, { error: 'slide not found' });
-        return json(res, 200, { ok: true });
       }
 
       return next();

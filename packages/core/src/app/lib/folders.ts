@@ -1,5 +1,6 @@
 import buildManifest from 'virtual:open-slide/folders';
 import { useCallback, useEffect, useState } from 'react';
+import { toast } from 'sonner';
 import type { Folder, FolderIcon, FoldersManifest } from './sdk';
 
 const EMPTY: FoldersManifest = { folders: [], assignments: {} };
@@ -77,8 +78,25 @@ async function duplicateSlideReq(slideId: string, newId?: string): Promise<strin
   return body.slideId;
 }
 
-async function deleteSlideReq(slideId: string): Promise<void> {
-  await request('DELETE', `/__slides/${slideId}`);
+async function deleteSlideReq(slideId: string) {
+  const result = await requestJson<{ cleanupPending?: boolean }>('DELETE', `/__slides/${slideId}`);
+  return result.cleanupPending === true;
+}
+
+function offerRetiredCleanup(slideId: string) {
+  toast.warning('Slide deleted. Its retired files are still on disk.', {
+    duration: Infinity,
+    action: {
+      label: 'Retry cleanup',
+      onClick: async () => {
+        try {
+          await request('DELETE', `/__slides/${slideId}/retired`);
+        } catch {
+          offerRetiredCleanup(slideId);
+        }
+      },
+    },
+  });
 }
 
 async function postFolder(name: string, icon: FolderIcon): Promise<Folder> {
@@ -223,7 +241,7 @@ export function useFolders(): UseFoldersResult {
 
   const deleteSlide = useCallback(
     async (slideId: string) => {
-      await deleteSlideReq(slideId);
+      if (await deleteSlideReq(slideId)) offerRetiredCleanup(slideId);
       await refresh();
     },
     [refresh],

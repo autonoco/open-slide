@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EditorActionRelay } from '../app/lib/editor-action-protocol.ts';
 import { createViteConfig } from './config.ts';
 import { editorSourceRevision } from './editor-actions.ts';
+import * as fileLocks from './file-lock.ts';
 import { makeContext } from './routes/context.ts';
 
 const slideId = 'example';
@@ -300,6 +301,15 @@ describe('lazy editor source and revisions', () => {
       expect(await readFile(authoring, 'utf8')).toBe(initial);
       await expect(readFile(compiled, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
       expect(await readFile(path.join(retired, 'assets', 'keep.png'), 'utf8')).toBe('local asset');
+      const retiredEntry = await fetch(new URL(`/@fs${path.join(retired, 'index.tsx')}`, origin));
+      expect(retiredEntry.status).toBe(403);
+      const upload = await fetch(new URL('/__assets/example/new.png', origin), {
+        method: 'POST',
+        body: 'upload while retired',
+      });
+      expect(upload.status).toBe(404);
+      await mkdir(path.dirname(compiled));
+      await writeFile(path.join(path.dirname(compiled), 'uncommitted.txt'), 'from an older server');
     } finally {
       spy.mockRestore();
     }
@@ -486,8 +496,8 @@ describe('lazy editor source and revisions', () => {
     });
     try {
       const reverted = await jsonRequest('/__edit/revert-asset', { assetPath });
-      expect(reverted.status).toBe(500);
-      await expect(reverted.json()).resolves.toMatchObject({ error: 'compiled entry unavailable' });
+      expect(reverted.status).toBe(503);
+      await expect(reverted.json()).resolves.toMatchObject({ changed: true, published: false });
       expect(await readFile(authoring, 'utf8')).toContain('<ImagePlaceholder');
       expect(await readFile(compiled, 'utf8')).toBe(withAsset);
       const blocked = await deleteAsset();
@@ -526,6 +536,46 @@ describe('lazy editor source and revisions', () => {
       expect((await fetch(asset, { method: 'DELETE' })).ok).toBe(true);
     },
   );
+
+  it('selects the literal asset name when a shorter filename also exists', async () => {
+    const dir = path.join(root, 'assets');
+    await mkdir(dir);
+    await writeFile(path.join(dir, 'a.png'), 'short');
+    await writeFile(path.join(dir, 'a.png#b.png'), 'literal');
+    const source = [
+      "import photo from '@assets/a.png#b.png';",
+      "import { ImagePlaceholder as P } from '@open-slide/core';",
+      'export default [() => <img src={photo} />];',
+    ].join('\n');
+    await writeFile(compiled, source);
+    await writeFile(authoring, source);
+
+    const unchanged = await jsonRequest('/__edit/revert-asset', { assetPath: '@assets/a.png' });
+    await expect(unchanged.json()).resolves.toEqual({ ok: true, changed: false });
+    expect((await fetch(new URL('/__assets/@global/a.png', origin), { method: 'DELETE' })).ok).toBe(
+      true,
+    );
+    expect(await readFile(authoring, 'utf8')).toBe(source);
+    const reverted = await jsonRequest('/__edit/revert-asset', {
+      assetPath: '@assets/a.png#b.png',
+    });
+    expect(reverted.ok).toBe(true);
+    expect(await readFile(authoring, 'utf8')).toContain('<P hint=');
+  });
+
+  it('checks nested asset module paths without broadening the upload filename rules', async () => {
+    const folder = path.join(path.dirname(compiled), 'assets', 'icons');
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, 'logo.png'), 'image');
+    const response = await jsonRequest('/__edit', {
+      line: 3,
+      column: 4,
+      baseRevision: editorSourceRevision(initial),
+      ops: [{ kind: 'set-attr-asset', attr: 'src', assetPath: './assets/icons/logo.png' }],
+    });
+    expect(response.ok).toBe(true);
+    expect(await readFile(authoring, 'utf8')).toContain('./assets/icons/logo.png');
+  });
 
   it('marks asset imports requiring manual cleanup and refuses their deletion', async () => {
     const source = "import '@assets/manual.png';\nexport default [() => <p>Hello</p>];";
@@ -610,10 +660,19 @@ describe('lazy editor source and revisions', () => {
         baseRevision: editorSourceRevision(initial),
         ops: [{ kind: 'set-attr-asset', attr: 'src', assetPath }],
       });
+    const editQueued = vi.fn();
+    const withFileLock = fileLocks.withFileLock;
+    let observingEdit = false;
+    const fileLockSpy = vi.spyOn(fileLocks, 'withFileLock').mockImplementation((target, task) => {
+      if (observingEdit && target === path.join(root, 'compiled')) editQueued();
+      return withFileLock(target, task);
+    });
     try {
       const removal = deleteAsset();
       await started;
+      observingEdit = true;
       const adding = edit();
+      await vi.waitFor(() => expect(editQueued).toHaveBeenCalledOnce());
       releaseUnlink();
       expect((await removal).ok).toBe(true);
       const refused = await adding;
@@ -624,12 +683,54 @@ describe('lazy editor source and revisions', () => {
       expect(await readFile(authoring, 'utf8')).toBe(initial);
     } finally {
       releaseUnlink();
+      fileLockSpy.mockRestore();
       spy.mockRestore();
     }
     await writeFile(file, 'image');
     expect((await edit()).ok).toBe(true);
     expect((await deleteAsset()).status).toBe(409);
     expect(await readFile(file, 'utf8')).toBe('image');
+  });
+
+  it('keeps the saved page operation when Vite publication fails', async () => {
+    const rename = fs.rename;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === compiled) throw new Error('compiled entry unavailable');
+      return rename(from, to);
+    });
+    try {
+      const response = await jsonRequest('/__slides/example/pages/0/duplicate', {});
+      expect(response.ok).toBe(true);
+      await expect(response.json()).resolves.toMatchObject({ ok: true, published: false });
+      expect(await readFile(compiled, 'utf8')).toBe(initial);
+      expect(await readFile(authoring, 'utf8')).not.toBe(initial);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('reports retired files separately and retries cleanup without deleting a live slide', async () => {
+    const retired = path.join(root, 'compiled', '.open-slide-retired', slideId);
+    const remove = fs.rm;
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+      if (file === retired) throw new Error('retired files unavailable');
+      return remove(file, options);
+    });
+    try {
+      const response = await jsonRequest('/__slides/example', {}, 'DELETE');
+      await expect(response.json()).resolves.toEqual({ ok: true, cleanupPending: true });
+      expect(await readFile(path.join(retired, 'index.tsx'), 'utf8')).toBe(initial);
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await jsonRequest('/__slides/example/retired', {}, 'DELETE')).ok).toBe(true);
+    await expect(readFile(path.join(retired, 'index.tsx'), 'utf8')).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await writeFixture('compiled');
+    await writeFixture('authoring');
+    expect((await jsonRequest('/__slides/example/retired', {}, 'DELETE')).status).toBe(409);
+    expect(await readFile(authoring, 'utf8')).toBe(initial);
   });
 
   it('retires deleted authoring content before another slide uses the same ID', async () => {

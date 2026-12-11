@@ -62,13 +62,14 @@ export async function listAssetUsages(slideId: string, name: string): Promise<As
 export async function revertAssetUsage(
   slideId: string,
   assetPath: string,
-): Promise<{ ok: boolean; status: number }> {
+): Promise<{ ok: boolean; status: number; error?: string }> {
   const res = await fetch('/__edit/revert-asset', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ slideId, assetPath }),
   });
-  return { ok: res.ok, status: res.status };
+  const error = res.ok ? undefined : (await res.json().catch(() => null))?.error;
+  return { ok: res.ok, status: res.status, error };
 }
 
 export async function uploadWithAutoRename(

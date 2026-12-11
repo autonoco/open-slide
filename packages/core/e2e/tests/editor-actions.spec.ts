@@ -178,5 +178,6 @@ test('warns when opening the last published slide after a refresh failure', asyn
   await expect(warning).toBeVisible();
   await page.unroute(routePath);
   await page.reload();
+  await expect(editorCanvas(page).getByText('Editable headline', { exact: true })).toBeVisible();
   await expect(warning).toHaveCount(0);
 });

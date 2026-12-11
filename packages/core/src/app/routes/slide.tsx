@@ -346,8 +346,13 @@ export function Slide() {
             const body = (await res.json().catch(() => ({ error: res.statusText }))) as {
               error?: string;
               layout?: string;
+              published?: boolean;
             };
             if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+            if (body.published === false && routedRef.current === slideId) {
+              setDeck({ slideId, pages: before });
+              window.location.reload();
+            }
             return body.layout;
           },
           revert: () => {

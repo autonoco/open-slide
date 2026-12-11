@@ -466,7 +466,7 @@ export const ja: Locale = {
       '{name} を削除しますか?スライド内でこのファイルを参照しているインポートは壊れます。',
     deleteAssetInUseDescription: '{name} は {slides} 枚のスライドで {count} 箇所使用されています。',
     deleteAssetManualHint:
-      'このファイルを削除する前に、一覧のスライドからアセットのインポートを削除してください。',
+      'このファイルを削除する前に、一覧のスライドでアセットの参照とインポートを削除するか置き換えてください。',
     deleteAssetInUseHint: '削除すると、これらの使用箇所は画像プレースホルダーに戻ります。',
     deleteAndRevert: '削除して戻す',
     toastRevertFailed: '{slideId} の使用箇所を戻せませんでした',

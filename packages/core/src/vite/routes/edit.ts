@@ -9,6 +9,7 @@ import {
 } from '../../editing/revert-asset.ts';
 import { GLOBAL_SCOPE, resolveScopedAssetFile } from '../../files/assets.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
+import { matchManagedAssetImport, resolveManagedAssetImport } from '../asset-imports.ts';
 import {
   actionOrigin,
   broadcastEditorActions,
@@ -85,28 +86,9 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     const original = new Set(managedAssetImports(before));
     for (const specifier of managedAssetImports(after)) {
       if (original.has(specifier)) continue;
-      const global = specifier.startsWith('@assets/');
-      const filename = specifier.slice((global ? '@assets/' : './assets/').length);
-      const names = new Set([filename, filename.split('?', 1)[0], filename.split(/[?#]/, 1)[0]]);
-      let exists = false;
-      for (const name of names) {
-        const file = resolveScopedAssetFile(
-          ctx.slidesRoot,
-          ctx.globalAssetsRoot,
-          global ? GLOBAL_SCOPE : slideId,
-          name,
-        );
-        if (!file) continue;
-        try {
-          if ((await fs.stat(file)).isFile()) {
-            exists = true;
-            break;
-          }
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        }
+      if (!resolveManagedAssetImport(ctx, slideId, specifier)) {
+        return `Asset is unavailable: ${specifier}`;
       }
-      if (!exists) return `Asset is unavailable: ${specifier}`;
     }
   }
 
@@ -183,7 +165,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           if (source === null) return json(res, 404, { error: 'slide not found' });
 
           if (staleSource(source, body.baseRevision)) {
-            if (typeof body.baseRevision === 'string') await publish(slideId, source);
+            if (typeof body.baseRevision === 'string') await publish(server, slideId, source);
             return json(res, 409, {
               error: 'The slide changed. Wait for the updated slide before saving.',
             });
@@ -235,7 +217,18 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
 
-          const result = applyRevertAsset(source, assetPath);
+          const global = assetPath.startsWith('@assets/');
+          const filename = assetPath.slice((global ? '@assets/' : './assets/').length);
+          const asset = resolveScopedAssetFile(
+            ctx.slidesRoot,
+            ctx.globalAssetsRoot,
+            global ? GLOBAL_SCOPE : slideId,
+            filename,
+          );
+          const matches = asset
+            ? matchManagedAssetImport(ctx, slideId, assetPath, asset)
+            : assetPath;
+          const result = applyRevertAsset(source, matches);
           if (!result.ok) return json(res, result.status, { error: result.error });
           const changed = result.source !== source;
           const served = sourceRoot ? await readPublished(slideId) : source;
@@ -245,13 +238,15 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
             });
           }
           if (changed) await fs.writeFile(file, result.source, 'utf8');
-          if (
-            (changed || hasAssetImport(served, assetPath)) &&
-            !(await publish(slideId, result.source))
-          ) {
-            return json(res, 409, {
-              error: 'The served slide is unavailable. Reopen it before retrying.',
-            });
+          if (changed || hasAssetImport(served, matches)) {
+            if (!(await publishSaved(server, slideId, result.source))) {
+              return json(res, 503, {
+                error:
+                  'The asset revert is saved but could not be published. Retry before deleting the file.',
+                changed,
+                published: false,
+              });
+            }
           }
           return json(res, 200, { ok: true, changed });
         });
@@ -273,7 +268,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           if (source === null) return json(res, 404, { error: 'slide not found' });
           if (staleSource(source, body.baseRevision)) {
             if (!body.dryRun && typeof body.baseRevision === 'string')
-              await publish(slideId, source);
+              await publish(server, slideId, source);
             return json(res, 409, {
               error: 'The slide changed. Wait for the updated slide before saving.',
             });

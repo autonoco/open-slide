@@ -457,7 +457,7 @@ export const zhTW: Locale = {
     deleteAssetTitle: '刪除素材',
     deleteAssetDescription: '要刪除 {name} 嗎?投影片中引用此檔案的匯入將失效。',
     deleteAssetInUseDescription: '{name} 在 {slides} 個投影片中被使用了 {count} 次。',
-    deleteAssetManualHint: '刪除此檔案前，請先從列出的投影片中移除此素材的匯入。',
+    deleteAssetManualHint: '刪除此檔案前，請在列出的投影片中移除或替換對此素材的參照與匯入。',
     deleteAssetInUseHint: '刪除後這些使用處會自動還原為圖片占位符。',
     deleteAndRevert: '刪除並還原',
     toastRevertFailed: '無法還原 {slideId} 中的使用',

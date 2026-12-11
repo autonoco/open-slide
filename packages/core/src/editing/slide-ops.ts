@@ -14,8 +14,9 @@ async function slideIdTaken(root: string, slideId: string): Promise<boolean> {
   let names: string[];
   try {
     names = await fs.readdir(root);
-  } catch {
-    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
   }
   const want = slideId.toLowerCase();
   return names.some((name) => name.toLowerCase() === want);

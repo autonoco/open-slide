@@ -467,7 +467,7 @@ export const es: Locale = {
       '¿Eliminar {name}? Las importaciones que hagan referencia a este archivo dejarán de funcionar.',
     deleteAssetInUseDescription: '{name} se usa en {count} lugar(es) de {slides} presentación(es).',
     deleteAssetManualHint:
-      'Quita las importaciones del recurso de las diapositivas indicadas antes de eliminar el archivo.',
+      'Quita o reemplaza las referencias y las importaciones del recurso en las diapositivas indicadas antes de eliminar el archivo.',
     deleteAssetInUseHint: 'Al eliminarlo, esos usos volverán a ser marcadores de imagen.',
     deleteAndRevert: 'Eliminar y revertir',
     toastRevertFailed: 'No se pudo revertir el uso en {slideId}',

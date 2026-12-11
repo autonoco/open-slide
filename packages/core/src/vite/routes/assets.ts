@@ -18,6 +18,7 @@ import {
   validateAssetName,
 } from '../../files/assets.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
+import { matchManagedAssetImport } from '../asset-imports.ts';
 import { withFileLock } from '../file-lock.ts';
 import { slideSource, withSlideLifecycleLock } from '../slide-source.ts';
 import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
@@ -57,20 +58,21 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
   async function removeAsset(scope: string, filename: string, file: string) {
     if (ctx.editorActionSourceRoot) {
       const assetPath = scope === GLOBAL_SCOPE ? `@assets/${filename}` : `./assets/${filename}`;
-      for await (const { source } of sources(scope)) {
-        if (hasAssetImport(source, assetPath)) {
+      for await (const { slideId, source } of sources(scope)) {
+        if (hasAssetImport(source, matchManagedAssetImport(ctx, slideId, assetPath, file))) {
           return { status: 409, body: { error: 'Asset is still imported by saved slide source.' } };
         }
       }
       for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
-        if (!hasAssetImport(source, assetPath)) continue;
+        const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
+        if (!hasAssetImport(source, matches)) continue;
         const entry = slides.entry(slideId);
         const published =
           entry &&
           (await withFileLock(entry, async () => {
             const saved = await readSlideSource(entry);
-            if (saved === null || hasAssetImport(saved, assetPath)) return false;
-            return await slides.publish(slideId, saved);
+            if (saved === null || hasAssetImport(saved, matches)) return false;
+            return await slides.publish(server, slideId, saved);
           }));
         if (!published) {
           return { status: 409, body: { error: 'Asset is still imported by a served slide.' } };
@@ -108,14 +110,17 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (!isGlobal && !SLIDE_ID_RE.test(scope)) {
           return json(res, 400, { error: 'invalid slideId' });
         }
+        const file = resolveScopedAssetFile(ctx.slidesRoot, ctx.globalAssetsRoot, scope, filename);
+        if (!file) return json(res, 400, { error: 'invalid path' });
         const usages: Array<{ slideId: string; count: number; manual?: true }> = [];
         let totalCount = 0;
         const authoringIds = new Set<string>();
         for await (const { slideId, source } of sources(scope)) {
           authoringIds.add(slideId);
-          const count = findAssetUsages(source, assetPath);
-          if (!hasAssetImport(source, assetPath)) continue;
-          if (applyRevertAsset(source, assetPath).ok) {
+          const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
+          if (!hasAssetImport(source, matches)) continue;
+          const count = findAssetUsages(source, matches);
+          if (applyRevertAsset(source, matches).ok) {
             usages.push({ slideId, count });
           } else {
             usages.push({ slideId, count, manual: true });
@@ -124,8 +129,9 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         }
         if (ctx.editorActionSourceRoot) {
           for await (const { slideId, source } of sources(scope, ctx.slidesRoot)) {
-            if (authoringIds.has(slideId) || !hasAssetImport(source, assetPath)) continue;
-            const count = findAssetUsages(source, assetPath);
+            const matches = matchManagedAssetImport(ctx, slideId, assetPath, file);
+            if (authoringIds.has(slideId) || !hasAssetImport(source, matches)) continue;
+            const count = findAssetUsages(source, matches);
             usages.push({ slideId, count, manual: true });
             totalCount += count;
           }
@@ -227,19 +233,6 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
             return json(res, 413, { error: 'file too large' });
           }
 
-          if (!overwrite) {
-            try {
-              await fs.access(file);
-              return json(res, 409, { error: 'asset exists' });
-            } catch {
-              // fall through — file does not exist, OK to write
-            }
-          }
-
-          const scopedDir = resolveScopedAssetsDir(ctx.slidesRoot, ctx.globalAssetsRoot, slideId);
-          if (!scopedDir) return json(res, 400, { error: 'invalid slideId' });
-          await fs.mkdir(scopedDir, { recursive: true });
-
           const chunks: Buffer[] = [];
           let total = 0;
           let oversized = false;
@@ -258,17 +251,44 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           });
           if (oversized) return json(res, 413, { error: 'file too large' });
 
-          await fs.writeFile(file, Buffer.concat(chunks));
-          const stat = await fs.stat(file);
-          return json(res, 200, {
-            ok: true,
-            name: filename,
-            size: stat.size,
-            createdAt: assetCreatedAt(stat.birthtimeMs, stat.mtimeMs),
-            mtime: stat.mtimeMs,
-            mime: mimeForFilename(filename),
-            url: `/__assets/${slideId}/${encodeURIComponent(filename)}`,
-          });
+          const upload = async () => {
+            if (ctx.editorActionSourceRoot && slideId !== GLOBAL_SCOPE) {
+              const authoring = slides.entry(slideId);
+              if (
+                !authoring ||
+                (await readSlideSource(authoring)) === null ||
+                (await slides.readPublished(slideId)) === null
+              ) {
+                return json(res, 404, { error: 'slide not found' });
+              }
+            }
+            if (!overwrite) {
+              try {
+                await fs.access(file);
+                return json(res, 409, { error: 'asset exists' });
+              } catch {
+                // fall through — file does not exist, OK to write
+              }
+            }
+
+            const scopedDir = resolveScopedAssetsDir(ctx.slidesRoot, ctx.globalAssetsRoot, slideId);
+            if (!scopedDir) return json(res, 400, { error: 'invalid slideId' });
+            await fs.mkdir(scopedDir, { recursive: true });
+            await fs.writeFile(file, Buffer.concat(chunks));
+            const stat = await fs.stat(file);
+            return json(res, 200, {
+              ok: true,
+              name: filename,
+              size: stat.size,
+              createdAt: assetCreatedAt(stat.birthtimeMs, stat.mtimeMs),
+              mtime: stat.mtimeMs,
+              mime: mimeForFilename(filename),
+              url: `/__assets/${slideId}/${encodeURIComponent(filename)}`,
+            });
+          };
+          return ctx.editorActionSourceRoot
+            ? await withSlideLifecycleLock(ctx.slidesRoot, upload)
+            : await upload();
         }
 
         if (method === 'PATCH') {

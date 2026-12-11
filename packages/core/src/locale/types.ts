@@ -141,7 +141,7 @@ export type Locale = {
     assetsTab: string;
     renameSlide: string;
     loadingEyebrow: string;
-    stalePublishedSlide: string;
+    stalePublishedSlide?: string;
     loadingAssetsEyebrow: string;
     emptyEyebrow: string;
     nothingToShow: string;
@@ -468,7 +468,7 @@ export type Locale = {
     deleteAssetDescription: string;
     /** template: "{name} is used in {count} place across {slides} slide." (singular/plural via {count}/{slides}) */
     deleteAssetInUseDescription: string;
-    deleteAssetManualHint: string;
+    deleteAssetManualHint?: string;
     deleteAssetInUseHint: string;
     deleteAndRevert: string;
     /** template: "Couldn't revert usage in {slideId}." */
