@@ -2,13 +2,23 @@ import { expect, test } from '@playwright/test';
 import type { EditorActions } from '../../src/app/lib/editor-action-protocol.ts';
 import { editorCanvas, openSlide } from './helpers.ts';
 
-test('a save receipt advances the revision without replacing a newer preview', async ({ page }) => {
+test('a native save receipt advances the revision without replaying the author broadcast', async ({
+  page,
+}) => {
   await page.goto('/');
   const state = await page.evaluate(async () => {
     const modulePath = '/lib/replay-editor-actions.ts';
-    const { acknowledgeEditorActions, installEditorActionReplay } = await import(modulePath);
-    installEditorActionReplay({ on() {}, off() {}, dispose() {} });
-    document.documentElement.setAttribute('data-open-slide-editor-client', 'author');
+    const { acknowledgeEditorActions, editorActionClientId, installEditorActionReplay } =
+      await import(modulePath);
+    let receive!: (update: EditorActions) => void;
+    installEditorActionReplay({
+      on(_: string, callback: typeof receive) {
+        receive = callback;
+      },
+      off() {},
+      dispose() {},
+    });
+    const clientId = editorActionClientId();
     const anchor = document.createElement('div');
     anchor.setAttribute('data-slide-edit-id', 'headline');
     anchor.setAttribute('data-slide-edit-slide', 'example');
@@ -16,23 +26,39 @@ test('a save receipt advances the revision without replacing a newer preview', a
     anchor.setAttribute('data-slide-editing', 'true');
     anchor.style.color = 'green';
     document.body.append(anchor);
+    const preview = anchor.cloneNode(false) as HTMLElement;
+    preview.removeAttribute('data-slide-editing');
+    preview.style.color = 'red';
+    document.body.append(preview);
 
     const receipt: EditorActions = {
       slideId: 'example',
-      editorClientId: 'author',
+      editorClientId: clientId,
       baseRevision: 'original',
       revision: 'saved',
+      sequence: 1,
       actions: [
         { kind: 'set-style', target: 'headline', key: 'color', before: 'red', value: 'blue' },
       ],
     };
-    acknowledgeEditorActions(receipt, 'author');
+    receive(receipt);
+    const loopbackColor = preview.style.color;
+    acknowledgeEditorActions(receipt, clientId);
     return {
+      clientId,
+      loopbackColor,
       revision: anchor.getAttribute('data-slide-edit-visible-revision'),
       color: anchor.style.color,
+      previewColor: preview.style.color,
     };
   });
-  expect(state).toEqual({ revision: 'saved', color: 'green' });
+  expect(state.clientId).toMatch(/^[a-f0-9]{32}$/);
+  expect(state).toMatchObject({
+    loopbackColor: 'red',
+    revision: 'saved',
+    color: 'green',
+    previewColor: 'blue',
+  });
 });
 
 test('retrying after a style reset applies the previously conflicted peer action', async ({

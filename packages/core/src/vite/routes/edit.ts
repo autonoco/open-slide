@@ -141,8 +141,11 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
         : null;
     await fs.writeFile(file, updated, 'utf8');
     if (message && coversEditorEdits(message, edits)) {
-      if (relay) message.editorClientId = actionOrigin(editorClientId);
-      const receipt = await broadcastEditorActions(server, message, relay);
+      message.editorClientId = actionOrigin(editorClientId);
+      const receipt = await broadcastEditorActions(server, message, {
+        relay,
+        alreadyPublished: !sourceRoot,
+      });
       if (receipt) return receipt.editorClientId ? { editorActions: receipt } : {};
     }
     return publishForResponse(server, slideId, updated);

@@ -197,6 +197,7 @@ export function saveNotes(
 export type NotesPluginOptions = {
   userCwd: string;
   slidesDir?: string;
+  editorActionBroadcasts?: boolean;
   editorActionSourceDir?: string;
   editorActionRelay?: EditorActionRelay;
 };
@@ -248,25 +249,27 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
           }
 
           const relay = opts.editorActionRelay;
-          const onWrite = opts.editorActionSourceDir
-            ? async (before: string, after: string): Promise<EditorSaveDelivery> => {
-                if (relay) {
-                  const receipt = await broadcastEditorActions(
-                    server,
-                    {
-                      slideId,
-                      editorClientId: actionOrigin(body.editorClientId),
-                      baseRevision: source.revision(slideId, before),
-                      revision: source.revision(slideId, after),
-                      actions: [],
-                    },
-                    relay,
-                  );
-                  if (receipt) return { editorActions: receipt };
+          const alreadyPublished = !opts.editorActionSourceDir;
+          const onWrite =
+            opts.editorActionSourceDir || opts.editorActionBroadcasts
+              ? async (before: string, after: string): Promise<EditorSaveDelivery> => {
+                  if (relay || alreadyPublished) {
+                    const receipt = await broadcastEditorActions(
+                      server,
+                      {
+                        slideId,
+                        editorClientId: actionOrigin(body.editorClientId),
+                        baseRevision: source.revision(slideId, before),
+                        revision: source.revision(slideId, after),
+                        actions: [],
+                      },
+                      { relay, alreadyPublished },
+                    );
+                    if (receipt?.editorClientId) return { editorActions: receipt };
+                  }
+                  return source.publishForResponse(server, slideId, after);
                 }
-                return source.publishForResponse(server, slideId, after);
-              }
-            : undefined;
+              : undefined;
           const result = await saveNotes(file, body.index, body.text, body.layout, onWrite);
           if (!result.ok) {
             return json(res, result.status, { error: result.error, layout: result.layout });

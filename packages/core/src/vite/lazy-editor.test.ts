@@ -95,16 +95,18 @@ async function startVite(
     editorActionSourceDir,
     editorActionRelay: hostRelay ? relay : undefined,
   });
-  vite = await createServer(
+  const server = await createServer(
     mergeConfig(config, {
       logLevel: 'silent',
       server: { middlewareMode: true, watch: null, ws: false },
     }),
   );
-  http = createHttpServer(vite.middlewares);
+  vite = server;
+  http = createHttpServer(server.middlewares);
   http.listen(0, '127.0.0.1');
   await once(http, 'listening');
   origin = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+  return server;
 }
 
 async function stopVite() {
@@ -572,7 +574,7 @@ describe('lazy editor source and revisions', () => {
     ['@global', '@assets', (root: string) => path.join(root, 'assets')],
     [slideId, './assets', () => path.join(path.dirname(compiled), 'assets')],
   ] as const)(
-    'protects asset usage in unpublished source for %s',
+    'keeps unpublished asset usage private while protecting the file for %s',
     async (scope, imports, assetDir) => {
       const directory = assetDir(root);
       await mkdir(directory, { recursive: true });
@@ -584,13 +586,10 @@ describe('lazy editor source and revisions', () => {
       const assetRoute = `/__assets/${scope}`;
       const listing = await fetch(new URL(assetRoute, origin));
       await expect(listing.json()).resolves.toMatchObject({
-        assets: [{ name: 'saved.png', unused: false }],
+        assets: [{ name: 'saved.png', unused: true }],
       });
       const usages = await fetch(new URL(`${assetRoute}/saved.png/usages`, origin));
-      await expect(usages.json()).resolves.toEqual({
-        usages: [{ slideId, count: 1 }],
-        totalCount: 1,
-      });
+      await expect(usages.json()).resolves.toEqual({ usages: [], totalCount: 0 });
       const deletion = await fetch(new URL(`${assetRoute}/saved.png`, origin), {
         method: 'DELETE',
       });
@@ -832,6 +831,7 @@ describe('lazy editor source and revisions', () => {
   it('marks asset imports requiring manual cleanup and refuses their deletion', async () => {
     const source = "import '@assets/manual.png';\nexport default [() => <p>Hello</p>];";
     await writeFile(authoring, source);
+    await writeFile(compiled, source);
     const asset = new URL('/__assets/@global/manual.png', origin);
     const usage = await fetch(new URL(`${asset}/usages`));
     await expect(usage.json()).resolves.toEqual({
@@ -1124,6 +1124,7 @@ describe('lazy editor source and revisions', () => {
 
   it('serves the saved title and design after retrying publication', async () => {
     const rename = fs.rename;
+    const designUrl = new URL('/__design?slideId=example', origin);
     const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
       if (to === compiled) throw new Error('compiled entry unavailable');
       return rename(from, to);
@@ -1136,6 +1137,8 @@ describe('lazy editor source and revisions', () => {
       });
       const design = await jsonRequest('/__design?slideId=example', { patch: {} }, 'PUT');
       await expect(design.json()).resolves.toMatchObject({ created: true, published: false });
+      const reader = await fetch(designUrl);
+      await expect(reader.json()).resolves.toMatchObject({ exists: false });
       expect(await readFile(compiled, 'utf8')).toBe(initial);
     } finally {
       spy.mockRestore();
@@ -1148,6 +1151,8 @@ describe('lazy editor source and revisions', () => {
     expect(published).toContain('Saved title');
     expect(published).toContain('const design: DesignSystem');
     expect(published).toBe(await readFile(authoring, 'utf8'));
+    const reader = await fetch(designUrl);
+    await expect(reader.json()).resolves.toMatchObject({ exists: true });
   });
 
   it('uses different editor revisions when a slide ID is reused with identical bytes', async () => {
@@ -1549,6 +1554,61 @@ describe('lazy editor source and revisions', () => {
     await expect(batch.json()).resolves.toMatchObject({ changed: true, published: true });
     expect(await readFile(compiled, 'utf8')).toBe(await readFile(authoring, 'utf8'));
     expect(await readFile(compiled, 'utf8')).toContain('Batch edit with no WebSocket');
+  });
+
+  it('returns a native editor receipt when the Vite WebSocket cannot deliver the save', async () => {
+    await stopVite();
+    const server = await startVite(undefined, { hostRelay: false });
+    const send = vi.spyOn(server.ws, 'send').mockImplementation(() => {
+      throw new Error('Socket unavailable');
+    });
+    const edit = (value: string) => ({
+      line: 3,
+      column: 4,
+      editorTarget: 'headline',
+      ops: [{ kind: 'set-text', value }],
+    });
+    try {
+      const note = await jsonRequest(
+        '/__notes',
+        { index: 0, text: 'Saved note', editorClientId },
+        'PUT',
+      );
+      expect(note.ok).toBe(true);
+      const noteBody = await note.json();
+      expect(noteBody.editorActions).toMatchObject({
+        editorClientId,
+        baseRevision: revisionOf(initial),
+        revision: revisionOf(await readFile(compiled, 'utf8')),
+        actions: [],
+      });
+      const response = await jsonRequest('/__edit', {
+        ...edit('Saved while disconnected'),
+        baseRevision: noteBody.editorActions.revision,
+        editorClientId,
+      });
+      expect(response.ok).toBe(true);
+      const body = await response.json();
+      expect(body.editorActions).toMatchObject({
+        editorClientId,
+        baseRevision: noteBody.editorActions.revision,
+        revision: revisionOf(await readFile(compiled, 'utf8')),
+      });
+      const next = await jsonRequest('/__edit/batch', {
+        edits: [edit('Saved again')],
+        baseRevision: body.editorActions.revision,
+        editorClientId,
+      });
+      expect(next.ok).toBe(true);
+      await expect(next.json()).resolves.toMatchObject({
+        changed: true,
+        editorActions: { editorClientId },
+      });
+      expect(await readFile(compiled, 'utf8')).toContain('Saved again');
+      expect(send).toHaveBeenCalledTimes(3);
+    } finally {
+      send.mockRestore();
+    }
   });
 
   it.each(['edit', 'batch', 'notes'] as const)(

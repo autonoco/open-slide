@@ -22,7 +22,7 @@ const sequences = new WeakMap<ViteDevServer, number>();
 export async function broadcastEditorActions(
   server: ViteDevServer,
   update: EditorActions,
-  relay?: EditorActionRelay,
+  { relay, alreadyPublished }: { relay?: EditorActionRelay; alreadyPublished: boolean },
 ): Promise<EditorActions | undefined> {
   if (relay && !update.editorClientId) return undefined;
   const sequence = (sequences.get(server) ?? 0) + 1;
@@ -48,7 +48,9 @@ export async function broadcastEditorActions(
     server.config.logger.error(
       `[open-slide] Editor action delivery failed for ${update.slideId}: ${String(error)}`,
     );
-    return undefined;
+    // Single-root saves write to the served file. The author can
+    // still use the HTTP receipt even if the WebSocket could not deliver.
+    return alreadyPublished ? message : undefined;
   } finally {
     clearTimeout(timer);
   }

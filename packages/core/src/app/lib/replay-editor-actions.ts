@@ -13,6 +13,7 @@ import {
 
 const TARGETS = `[${EDITOR_ACTION_TARGET_ATTR}][${EDITOR_ACTION_REVISION_ATTR}]`;
 const REPLAY_LIMIT = 32;
+let nativeClientId: string | undefined;
 
 export function editorActionClientId(): string | undefined {
   return typeof document === 'undefined'
@@ -125,6 +126,7 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
   }
 
   function onActions(update: EditorActions) {
+    if (!socket && update.editorClientId && update.editorClientId === nativeClientId) return;
     remember(update, true);
   }
 
@@ -161,6 +163,10 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
       document.documentElement.removeAttribute(EDITOR_ACTION_CLIENT_ATTR),
     );
   } else {
+    nativeClientId ??= Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+      byte.toString(16).padStart(2, '0'),
+    ).join('');
+    document.documentElement.setAttribute(EDITOR_ACTION_CLIENT_ATTR, nativeClientId);
     hot.on(EDITOR_ACTION_EVENT, onActions);
   }
   window.addEventListener(EDITOR_ACTION_ACK_EVENT, onAcknowledgement);

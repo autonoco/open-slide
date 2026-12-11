@@ -365,7 +365,7 @@ export function designPlugin(opts: DesignPluginOptions): Plugin {
 
         try {
           if (method === 'GET' && url.pathname === '/') {
-            const source = await readSlideSource(file);
+            const source = await slides.readPublished(slideId);
             if (source === null) return json(res, 404, { error: 'slide not found' });
             const parsed = parseSlideDesign(source);
             if (parsed.ok) {
