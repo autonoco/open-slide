@@ -12,6 +12,7 @@ import {
 } from 'react';
 import { toast } from 'sonner';
 import { requestAgent, useAgentStatus } from '@/lib/agent/use-agent';
+import { EDITOR_ACTION_REVISION_ATTR } from '@/lib/editor-action-protocol';
 import { findSlideSource } from '@/lib/inspector/fiber';
 import { useFreezeSlideMotion } from '@/lib/inspector/freeze-motion';
 import { type Point, type Rect, rectContains } from '@/lib/inspector/geometry';
@@ -180,11 +181,16 @@ export function CommentLayer() {
         // Pages often share a wrapper component, so the target loc alone
         // would match on every page; the stored page index decides.
         if (comment.page !== undefined && comment.page !== pageIndex) continue;
-        const anchor = comment.target
+        const candidate = comment.target
           ? canvas.root.querySelector<HTMLElement>(
               `[data-slide-loc="${comment.target.line}:${comment.target.column}"]`,
             )
           : null;
+        const anchor =
+          !comment.targetRevision ||
+          candidate?.getAttribute(EDITOR_ACTION_REVISION_ATTR) === comment.targetRevision
+            ? candidate
+            : null;
         if (anchor) {
           pins[comment.id] = {
             frame: comment.rect ? region(comment.rect) : element(anchor),
@@ -241,7 +247,7 @@ export function CommentLayer() {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['data-slide-loc', 'style', 'class'],
+      attributeFilter: ['data-slide-loc', EDITOR_ACTION_REVISION_ATTR, 'style', 'class'],
     });
     window.addEventListener('resize', schedule);
     window.addEventListener('scroll', schedule, true);

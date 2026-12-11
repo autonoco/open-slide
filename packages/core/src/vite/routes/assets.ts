@@ -13,7 +13,7 @@ import {
   validateAssetName,
 } from '../../files/assets.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
-import { type ApiContext, json, readBody } from './context.ts';
+import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
 
 // GET    /__assets/:scope                     list assets in slide or @global
 // GET    /__assets/:scope/:file               serve raw asset bytes
@@ -23,6 +23,29 @@ import { type ApiContext, json, readBody } from './context.ts';
 // GET    /__assets/:scope/:file/usages        count <img src={import}> references
 
 export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): void {
+  const sourceRoot = ctx.editorActionSourceRoot ?? ctx.slidesRoot;
+
+  async function* sources(scope: string) {
+    let slideIds = [scope];
+    if (scope === GLOBAL_SCOPE) {
+      try {
+        const entries = await fs.readdir(sourceRoot, { withFileTypes: true });
+        slideIds = entries
+          .filter((entry) => entry.isDirectory() && SLIDE_ID_RE.test(entry.name))
+          .map((entry) => entry.name);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+        throw error;
+      }
+    }
+    for (const slideId of slideIds) {
+      const entry = resolveSlideEntry(sourceRoot, slideId);
+      if (!entry) continue;
+      const source = await readSlideSource(entry);
+      if (source !== null) yield { slideId, source };
+    }
+  }
+
   server.middlewares.use('/__assets', async (req, res, next) => {
     const url = new URL(req.url ?? '/', 'http://local');
     const method = req.method ?? 'GET';
@@ -40,35 +63,15 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
         const isGlobal = scope === GLOBAL_SCOPE;
         const assetPath = isGlobal ? `@assets/${filename}` : `./assets/${filename}`;
 
-        let slideIds: string[];
-        if (isGlobal) {
-          try {
-            const entries = await fs.readdir(ctx.slidesRoot, { withFileTypes: true });
-            slideIds = entries
-              .filter((e) => e.isDirectory() && SLIDE_ID_RE.test(e.name))
-              .map((e) => e.name);
-          } catch {
-            slideIds = [];
-          }
-        } else {
-          if (!SLIDE_ID_RE.test(scope)) return json(res, 400, { error: 'invalid slideId' });
-          slideIds = [scope];
+        if (!isGlobal && !SLIDE_ID_RE.test(scope)) {
+          return json(res, 400, { error: 'invalid slideId' });
         }
-
         const usages: Array<{ slideId: string; count: number }> = [];
         let totalCount = 0;
-        for (const sid of slideIds) {
-          const entry = resolveSlideEntry(ctx.slidesRoot, sid);
-          if (!entry) continue;
-          let source: string;
-          try {
-            source = await fs.readFile(entry, 'utf8');
-          } catch {
-            continue;
-          }
+        for await (const { slideId, source } of sources(scope)) {
           const count = findAssetUsages(source, assetPath);
           if (count > 0) {
-            usages.push({ slideId: sid, count });
+            usages.push({ slideId, count });
             totalCount += count;
           }
         }
@@ -117,30 +120,9 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
 
         if (assets.length > 0) {
           const isGlobal = slideId === GLOBAL_SCOPE;
-          let scanIds: string[];
-          if (isGlobal) {
-            try {
-              const dirs = await fs.readdir(ctx.slidesRoot, { withFileTypes: true });
-              scanIds = dirs
-                .filter((e) => e.isDirectory() && SLIDE_ID_RE.test(e.name))
-                .map((e) => e.name);
-            } catch {
-              scanIds = [];
-            }
-          } else {
-            scanIds = SLIDE_ID_RE.test(slideId) ? [slideId] : [];
-          }
           const paths = assets.map((a) => (isGlobal ? `@assets/${a.name}` : `./assets/${a.name}`));
           const pathToAsset = new Map(paths.map((p, i) => [p, assets[i]]));
-          for (const sid of scanIds) {
-            const entry = resolveSlideEntry(ctx.slidesRoot, sid);
-            if (!entry) continue;
-            let source: string;
-            try {
-              source = await fs.readFile(entry, 'utf8');
-            } catch {
-              continue;
-            }
+          for await (const { source } of sources(slideId)) {
             for (const p of findReferencedAssets(source, paths)) {
               const a = pathToAsset.get(p);
               if (a) a.unused = false;
@@ -274,6 +256,17 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
           const requestCheck = validateMutationRequest(req);
           if (!requestCheck.ok) {
             return json(res, requestCheck.status, { error: requestCheck.error });
+          }
+          if (ctx.editorActionSourceRoot) {
+            const assetPath =
+              slideId === GLOBAL_SCOPE ? `@assets/${filename}` : `./assets/${filename}`;
+            for await (const { source } of sources(slideId)) {
+              if (findReferencedAssets(source, [assetPath]).has(assetPath)) {
+                return json(res, 409, {
+                  error: 'Asset is still referenced by saved slide source.',
+                });
+              }
+            }
           }
           try {
             await fs.unlink(file);

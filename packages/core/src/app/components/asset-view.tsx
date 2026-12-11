@@ -174,8 +174,12 @@ export function AssetView({ slideId }: Props) {
   const [dragActive, setDragActive] = useState(false);
   const [conflict, setConflict] = useState<ConflictState | null>(null);
   const [preview, setPreview] = useState<AssetEntry | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState<AssetEntry | null>(null);
-  const [confirmDeleteUsages, setConfirmDeleteUsages] = useState<AssetUsage[] | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{
+    asset: AssetEntry;
+    scope: string;
+    usages: AssetUsage[] | null;
+  } | null>(null);
+  const confirmDelete = pendingDelete?.scope === effectiveSlideId ? pendingDelete : null;
   const [renaming, setRenaming] = useState<string | null>(null);
   const [logoSearchOpen, setLogoSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -282,11 +286,16 @@ export function AssetView({ slideId }: Props) {
   }
 
   function prepareDelete(asset: AssetEntry) {
-    setConfirmDelete(asset);
-    setConfirmDeleteUsages(null);
+    const pending = { asset, scope: effectiveSlideId, usages: null };
+    setPendingDelete(pending);
     listAssetUsages(effectiveSlideId, asset.name)
-      .then((usages) => setConfirmDeleteUsages(usages))
-      .catch(() => setConfirmDeleteUsages([]));
+      .then((usages) => {
+        setPendingDelete((current) => (current === pending ? { ...pending, usages } : current));
+      })
+      .catch((error) => {
+        setPendingDelete((current) => (current === pending ? null : current));
+        toast.error(String(error));
+      });
   }
 
   if (!available) {
@@ -599,17 +608,13 @@ export function AssetView({ slideId }: Props) {
 
       {confirmDelete && (
         <DeleteDialog
-          asset={confirmDelete}
-          usages={confirmDeleteUsages}
-          onCancel={() => {
-            setConfirmDelete(null);
-            setConfirmDeleteUsages(null);
-          }}
+          asset={confirmDelete.asset}
+          usages={confirmDelete.usages}
+          onCancel={() => setPendingDelete(null)}
           onConfirm={async () => {
-            const target = confirmDelete;
-            const usages = confirmDeleteUsages ?? [];
-            setConfirmDelete(null);
-            setConfirmDeleteUsages(null);
+            const { asset: target, usages } = confirmDelete;
+            if (!usages) return;
+            setPendingDelete(null);
             const assetPath =
               scope === 'global' ? `@assets/${target.name}` : `./assets/${target.name}`;
             for (const u of usages) {

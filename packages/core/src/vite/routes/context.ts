@@ -1,3 +1,4 @@
+import { lstatSync, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -30,6 +31,27 @@ export type ApiPluginOptions = {
   editorActionRelay?: EditorActionRelay;
 };
 
+function canonicalDirectory(directory: string): string {
+  try {
+    return realpathSync(directory);
+  } catch (error) {
+    const parent = path.dirname(directory);
+    if (
+      parent === directory ||
+      (error as NodeJS.ErrnoException).code !== 'ENOENT' ||
+      lstatSync(directory, { throwIfNoEntry: false })?.isSymbolicLink()
+    ) {
+      throw error;
+    }
+    return path.join(canonicalDirectory(parent), path.basename(directory));
+  }
+}
+
+function containsDirectory(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
 export function makeContext(opts: ApiPluginOptions): ApiContext {
   const userCwd = opts.userCwd;
   const slidesDir = opts.slidesDir ?? 'slides';
@@ -40,8 +62,17 @@ export function makeContext(opts: ApiPluginOptions): ApiContext {
   const editorActionSourceRoot = opts.editorActionSourceDir
     ? path.resolve(userCwd, opts.editorActionSourceDir)
     : undefined;
-  if (editorActionSourceRoot === slidesRoot) {
-    throw new Error('Lazy editor source and Vite output must use separate directories.');
+  if (editorActionSourceRoot) {
+    const authoring = canonicalDirectory(editorActionSourceRoot);
+    const compiled = canonicalDirectory(slidesRoot);
+    if (
+      containsDirectory(editorActionSourceRoot, slidesRoot) ||
+      containsDirectory(slidesRoot, editorActionSourceRoot) ||
+      containsDirectory(authoring, compiled) ||
+      containsDirectory(compiled, authoring)
+    ) {
+      throw new Error('Lazy editor source and Vite output must use non-overlapping directories.');
+    }
   }
   return {
     userCwd,

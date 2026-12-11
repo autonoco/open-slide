@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import fs, { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EditorActionRelay } from '../app/lib/editor-action-protocol.ts';
 import { createViteConfig } from './config.ts';
 import { editorSourceRevision } from './editor-actions.ts';
+import { makeContext } from './routes/context.ts';
 
 const slideId = 'example';
 const initial = [
@@ -91,6 +92,47 @@ describe('lazy editor source and revisions', () => {
     await rm(root, { recursive: true, force: true });
   });
 
+  it('rejects equal or nested configured roots, including directory aliases', async () => {
+    const config = { userCwd: root, coreVersion: 'test', agentEnabled: false };
+    await symlink(path.join(root, 'compiled'), path.join(root, 'alias'), 'dir');
+    for (const [slidesDir, editorActionSourceDir] of [
+      ['compiled', 'compiled'],
+      ['compiled', 'compiled/inner'],
+      ['authoring/compiled', 'authoring'],
+      ['compiled', 'alias/new'],
+    ]) {
+      expect(() => makeContext({ ...config, slidesDir, editorActionSourceDir })).toThrow(
+        'non-overlapping directories',
+      );
+    }
+    expect(
+      makeContext({
+        ...config,
+        slidesDir: 'compiled',
+        editorActionSourceDir: 'compiled-authoring',
+      }),
+    ).toHaveProperty('editorActionSourceRoot', path.join(root, 'compiled-authoring'));
+  });
+
+  it('only publishes on a document open initiated by the user or the editor origin', async () => {
+    const saved = await jsonRequest('/__notes', { index: 0, text: 'Pending source' }, 'PUT');
+    expect(saved.ok).toBe(true);
+    const headers = { accept: 'text/html' };
+    for (const site of [undefined, 'cross-site', 'same-site']) {
+      const opened = await fetch(new URL('/s/example', origin), {
+        headers: site ? { ...headers, 'sec-fetch-site': site } : headers,
+      });
+      await opened.text();
+      expect(await readFile(compiled, 'utf8')).toBe(initial);
+    }
+    const opened = await fetch(new URL('/s/example', origin), {
+      headers: { ...headers, 'sec-fetch-site': 'same-origin' },
+    });
+    expect(opened.ok).toBe(true);
+    await opened.text();
+    expect(await readFile(compiled, 'utf8')).toContain('Pending source');
+  });
+
   it('keeps saved speaker notes when the next client opens the deck', async () => {
     const saved = await jsonRequest('/__notes', { index: 0, text: 'Preserve this note.' }, 'PUT');
     expect(saved.status).toBe(200);
@@ -100,7 +142,7 @@ describe('lazy editor source and revisions', () => {
     expect(await readFile(compiled, 'utf8')).toBe(initial);
 
     const opened = await fetch(new URL(`/s/${slideId}`, origin), {
-      headers: { accept: 'text/html' },
+      headers: { accept: 'text/html', 'sec-fetch-site': 'none' },
     });
     expect(opened.status).toBe(200);
     await opened.text();
@@ -179,7 +221,9 @@ describe('lazy editor source and revisions', () => {
     ).resolves.toEqual({ ok: true });
     const saved = await readFile(authoring, 'utf8');
     expect(saved).not.toBe(withPage);
-    const opened = await fetch(new URL('/s/example', origin), { headers: { accept: 'text/html' } });
+    const opened = await fetch(new URL('/s/example', origin), {
+      headers: { accept: 'text/html', 'sec-fetch-site': 'none' },
+    });
     await opened.text();
     expect(await readFile(compiled, 'utf8')).toBe(saved);
     const listed = await fetch(new URL('/__comments?slideId=example', origin));
@@ -187,6 +231,109 @@ describe('lazy editor source and revisions', () => {
       comments: [{ id, note: 'Updated comment' }],
     });
   });
+
+  it('returns compiled pin coordinates with the latest notes while the sources differ', async () => {
+    const add = await jsonRequest('/__comments/add', {
+      line: 7,
+      column: 4,
+      text: 'Pin this target',
+      baseRevision: editorSourceRevision(initial),
+    });
+    expect(add.ok).toBe(true);
+    const { id } = await add.json();
+    const published = await readFile(compiled, 'utf8');
+    await writeFile(authoring, `\n\n${published.replace('Intended target', 'Updated target')}`);
+    const getComments = async () =>
+      (await fetch(new URL('/__comments?slideId=example', origin))).json();
+    const beforeOpen = await getComments();
+    expect(beforeOpen).toMatchObject({
+      comments: [
+        {
+          id,
+          targetRevision: editorSourceRevision(published),
+          target: { line: expect.any(Number), column: 4 },
+        },
+      ],
+    });
+    const opened = await fetch(new URL('/s/example', origin), {
+      headers: { accept: 'text/html', 'sec-fetch-site': 'none' },
+    });
+    await opened.text();
+    const afterOpen = await getComments();
+    expect(afterOpen.comments[0].target.line).toBe(beforeOpen.comments[0].target.line + 2);
+  });
+
+  it('preserves the authoring directory when removal of the compiled copy fails', async () => {
+    const remove = fs.rm;
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+      if (file === path.dirname(compiled)) throw new Error('compiled directory unavailable');
+      return remove(file, options);
+    });
+    try {
+      const failed = await jsonRequest('/__slides/example', {}, 'DELETE');
+      expect(failed.ok).toBe(false);
+      await failed.json();
+      expect(await readFile(authoring, 'utf8')).toBe(initial);
+    } finally {
+      spy.mockRestore();
+    }
+    const retried = await jsonRequest('/__slides/example', {}, 'DELETE');
+    expect(retried.ok).toBe(true);
+    await expect(readFile(authoring, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(compiled, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps a new slide available when only temporary source cleanup fails', async () => {
+    const remove = fs.rm;
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (file, options) => {
+      if (String(file).startsWith(path.join(root, 'authoring')) && String(file).endsWith('.tmp')) {
+        throw new Error('cleanup unavailable');
+      }
+      return remove(file, options);
+    });
+    try {
+      const response = await jsonRequest('/__slides', {});
+      expect(response.ok).toBe(true);
+      const { slideId: newId } = await response.json();
+      const stored = await readFile(path.join(root, 'authoring', newId, 'index.tsx'), 'utf8');
+      expect(stored).toContain('export default');
+      expect(await readFile(path.join(root, 'compiled', newId, 'index.tsx'), 'utf8')).toBe(stored);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([
+    ['@global', '@assets', (root: string) => path.join(root, 'assets')],
+    [slideId, './assets', () => path.join(path.dirname(compiled), 'assets')],
+  ] as const)(
+    'protects asset usage in unpublished source for %s',
+    async (scope, imports, assetDir) => {
+      const directory = assetDir(root);
+      await mkdir(directory, { recursive: true });
+      await writeFile(path.join(directory, 'saved.png'), 'image');
+      await writeFile(
+        authoring,
+        `import saved from '${imports}/saved.png';\nexport default [() => <img src={saved} />];`,
+      );
+      const assetRoute = `/__assets/${scope}`;
+      const listing = await fetch(new URL(assetRoute, origin));
+      await expect(listing.json()).resolves.toMatchObject({
+        assets: [{ name: 'saved.png', unused: false }],
+      });
+      const usages = await fetch(new URL(`${assetRoute}/saved.png/usages`, origin));
+      await expect(usages.json()).resolves.toEqual({
+        usages: [{ slideId, count: 1 }],
+        totalCount: 1,
+      });
+      const deletion = await fetch(new URL(`${assetRoute}/saved.png`, origin), {
+        method: 'DELETE',
+      });
+      expect(deletion.status).toBe(409);
+      expect(await readFile(path.join(directory, 'saved.png'), 'utf8')).toBe('image');
+      expect(await readFile(compiled, 'utf8')).toBe(initial);
+    },
+  );
 
   it('retires deleted authoring content before another slide uses the same ID', async () => {
     const other = await Promise.all([
@@ -202,7 +349,9 @@ describe('lazy editor source and revisions', () => {
     const duplicated = await jsonRequest('/__slides/other/duplicate', { newId: 'example' });
     expect(duplicated.status).toBe(200);
     await duplicated.json();
-    const opened = await fetch(new URL('/s/example', origin), { headers: { accept: 'text/html' } });
+    const opened = await fetch(new URL('/s/example', origin), {
+      headers: { accept: 'text/html', 'sec-fetch-site': 'none' },
+    });
     await opened.text();
     expect(await readFile(authoring, 'utf8')).toContain('>Replacement<');
     expect(await readFile(compiled, 'utf8')).toContain('>Replacement<');

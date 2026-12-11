@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { ViteDevServer } from 'vite';
+import type { Logger, ViteDevServer } from 'vite';
 import { resolveSlideEntry } from '../editing/slide-ops.ts';
 import { withFileLock } from './file-lock.ts';
 import { readSlideSource } from './routes/context.ts';
@@ -34,7 +34,7 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     }
   }
 
-  async function seed(slideId: string, compiled: string) {
+  async function seed(logger: Logger, slideId: string, compiled: string) {
     if (!authoringRoot) return;
     const authoring = entry(slideId);
     if (!authoring) throw new Error('invalid slideId');
@@ -46,7 +46,13 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
         await fs.writeFile(temp, content, 'utf8');
         await fs.link(temp, authoring);
       } finally {
-        await fs.rm(temp, { force: true });
+        try {
+          await fs.rm(temp, { force: true });
+        } catch (error) {
+          logger.warn(
+            `[open-slide] Could not remove temporary source for ${slideId}: ${String(error)}`,
+          );
+        }
       }
     });
   }

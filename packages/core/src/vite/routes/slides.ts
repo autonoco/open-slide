@@ -81,7 +81,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
 
   async function seedSlide(slideId: string, file: string) {
     try {
-      await source.seed(slideId, file);
+      await source.seed(server.config.logger, slideId, file);
       return true;
     } catch (error) {
       await rmSlideDir(ctx.slidesRoot, slideId);
@@ -333,12 +333,13 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (!entry) return json(res, 400, { error: 'invalid slideId' });
         const removed = await lifecycle(() =>
           withFileLock(entry, async () => {
+            // Retire the served copy first so a failure leaves the source recoverable.
+            if (!(await rmSlideDir(ctx.slidesRoot, slideId))) return false;
             if (
               ctx.editorActionSourceRoot &&
               !(await rmSlideDir(ctx.editorActionSourceRoot, slideId))
             )
               return false;
-            if (!(await rmSlideDir(ctx.slidesRoot, slideId))) return false;
             const manifest = await readManifest(ctx.manifestPath);
             delete manifest.assignments[slideId];
             await writeManifest(ctx.manifestPath, manifest);

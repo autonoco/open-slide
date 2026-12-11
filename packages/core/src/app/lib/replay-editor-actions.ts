@@ -96,6 +96,7 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
     if (!history.size) {
       observer.observe(document.documentElement, {
         childList: true,
+        characterData: true,
         subtree: true,
         attributeFilter: [EDITOR_ACTION_REVISION_ATTR, 'data-slide-editing', 'style'],
       });
@@ -134,13 +135,8 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
     if (!history.size) return;
     const targets = new Set<HTMLElement>();
     for (const record of records) {
-      if (
-        record.type === 'attributes' &&
-        record.target instanceof HTMLElement &&
-        record.target.matches(TARGETS)
-      ) {
-        targets.add(record.target);
-      }
+      const element = record.type === 'characterData' ? record.target.parentElement : record.target;
+      if (element instanceof HTMLElement && element.matches(TARGETS)) targets.add(element);
       for (const node of record.addedNodes) {
         if (!(node instanceof HTMLElement)) continue;
         if (node.matches(TARGETS)) targets.add(node);

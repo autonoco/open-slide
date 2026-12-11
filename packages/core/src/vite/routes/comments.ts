@@ -18,7 +18,13 @@ import { validateMutationRequest } from '../../http/request-guard.ts';
 import { editorSourceRevision } from '../editor-actions.ts';
 import { withFileLock } from '../file-lock.ts';
 import { slideSource } from '../slide-source.ts';
-import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
+import {
+  type ApiContext,
+  json,
+  readBody,
+  readSlideSource,
+  resolveSlideEntryPath,
+} from './context.ts';
 
 // GET    /__comments        list markers for ?slideId=…
 // POST   /__comments/add    add marker { slideId, line, column?, text, hint?, rect?, page? }
@@ -49,7 +55,23 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
         if (!file) return json(res, 400, { error: 'invalid slideId' });
         const source = await readSlideSource(file);
         if (source === null) return json(res, 404, { error: 'slide not found' });
-        return json(res, 200, { comments: resolveTargets(source, parseMarkers(source)) });
+        const markers = parseMarkers(source);
+        if (!ctx.editorActionSourceRoot || !markers.length) {
+          return json(res, 200, { comments: resolveTargets(source, markers) });
+        }
+
+        const compiledEntry = resolveSlideEntryPath(ctx, slideId);
+        const compiled = compiledEntry ? await readSlideSource(compiledEntry) : null;
+        const targetRevision = compiled === null ? undefined : editorSourceRevision(compiled);
+        const compiledMarkers =
+          compiled === null ? [] : resolveTargets(compiled, parseMarkers(compiled));
+        const targets = new Map(compiledMarkers.map((marker) => [marker.id, marker.target]));
+        const comments = markers.map((marker) => ({
+          ...marker,
+          target: targets.get(marker.id) ?? null,
+          targetRevision,
+        }));
+        return json(res, 200, { comments });
       }
 
       if (method === 'POST' && url.pathname === '/add') {

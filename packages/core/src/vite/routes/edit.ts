@@ -73,6 +73,10 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
       const slideId = /^\/s\/([A-Za-z0-9_-]+)\/?$/.exec(path)?.[1];
       const file = slideId && sourceFile(slideId);
       if (!file || !slideId) return next();
+      const site = req.headers['sec-fetch-site'];
+      if ((site !== 'same-origin' && site !== 'none') || !validateMutationRequest(req).ok) {
+        return next();
+      }
       try {
         await withSlideLifecycleLock(ctx.slidesRoot, () =>
           withFileLock(file, async () => {

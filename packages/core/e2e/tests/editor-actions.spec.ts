@@ -116,3 +116,49 @@ test('bundled slide updates refresh the global asset list', async ({ page }) => 
   });
   expect((await request).method()).toBe('GET');
 });
+
+test('a peer text edit retries when undo restores the old content', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const modulePath = '/lib/replay-editor-actions.ts';
+    const { installEditorActionReplay } = await import(modulePath);
+    let receive!: (update: EditorActions) => void;
+    installEditorActionReplay({
+      on(_: string, callback: typeof receive) {
+        receive = callback;
+      },
+      off() {},
+      dispose() {},
+    });
+    for (const id of ['text-node-added', 'text-node-edited']) {
+      const anchor = document.createElement('div');
+      anchor.id = id;
+      anchor.textContent = 'Local preview';
+      anchor.setAttribute('data-slide-edit-id', 'headline');
+      anchor.setAttribute('data-slide-edit-slide', 'example');
+      anchor.setAttribute('data-slide-edit-revision', 'original');
+      document.body.append(anchor);
+    }
+    receive({
+      slideId: 'example',
+      baseRevision: 'original',
+      revision: 'saved',
+      actions: [{ kind: 'set-text', target: 'headline', before: 'Original', value: 'From peer' }],
+    });
+  });
+
+  const replaced = page.locator('#text-node-added');
+  const edited = page.locator('#text-node-edited');
+  await expect(replaced).toHaveText('Local preview');
+  await expect(edited).toHaveText('Local preview');
+  await replaced.evaluate((element) => {
+    element.textContent = 'Original';
+  });
+  await edited.evaluate((element) => {
+    (element.firstChild as Text).data = 'Original';
+  });
+  for (const anchor of [replaced, edited]) {
+    await expect(anchor).toHaveText('From peer');
+    await expect(anchor).toHaveAttribute('data-slide-edit-visible-revision', 'saved');
+  }
+});

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { changedSlideIds } from './slides';
 
 export const GLOBAL_ASSET_SCOPE = '@global';
@@ -54,9 +54,9 @@ export type AssetUsage = { slideId: string; count: number };
 
 export async function listAssetUsages(slideId: string, name: string): Promise<AssetUsage[]> {
   const res = await fetch(`/__assets/${slideId}/${encodeURIComponent(name)}/usages`);
-  if (!res.ok) return [];
-  const data = (await res.json().catch(() => null)) as { usages?: AssetUsage[] } | null;
-  return data?.usages ?? [];
+  if (!res.ok) throw new Error(`GET asset usages failed (${res.status})`);
+  const data = (await res.json()) as { usages: AssetUsage[] };
+  return data.usages;
 }
 
 export async function revertAssetUsage(
@@ -202,37 +202,44 @@ export type UseAssetsResult = {
   refresh: () => Promise<void>;
 };
 
+const EMPTY_ASSETS: AssetEntry[] = [];
 const NOOP_RESULT = { ok: false, status: 0 } as const;
 
 export function useAssets(slideId: string): UseAssetsResult {
   const available = import.meta.env.DEV;
-  const [assets, setAssets] = useState<AssetEntry[]>([]);
-  const [loading, setLoading] = useState(available);
+  const [snapshot, setSnapshot] = useState<{ scope: string; assets: AssetEntry[] } | null>(null);
+  const activeScope = useRef<{ id: string; request: number } | null>(null);
+  const assets = snapshot?.scope === slideId ? snapshot.assets : EMPTY_ASSETS;
+  const loading = available && snapshot?.scope !== slideId;
 
   const refresh = useCallback(async () => {
-    if (!available) return;
-    const next = await listAssets(slideId);
-    setAssets(next);
+    const scope = activeScope.current;
+    if (!scope || scope.id !== slideId) return;
+    const request = ++scope.request;
+    try {
+      const next = await listAssets(slideId);
+      if (activeScope.current === scope && scope.request === request) {
+        setSnapshot({ scope: slideId, assets: next });
+      }
+    } catch (error) {
+      if (activeScope.current === scope && scope.request === request) {
+        setSnapshot((previous) =>
+          previous?.scope === slideId ? previous : { scope: slideId, assets: [] },
+        );
+      }
+      throw error;
+    }
   }, [slideId]);
 
   useEffect(() => {
     if (!available) return;
-    let cancelled = false;
-    setLoading(true);
-    listAssets(slideId)
-      .then((next) => {
-        if (!cancelled) {
-          setAssets(next);
-          setLoading(false);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setLoading(false);
-      });
+    activeScope.current = { id: slideId, request: 0 };
+    setSnapshot(null);
+    refresh().catch(() => {});
     return () => {
-      cancelled = true;
+      activeScope.current = null;
     };
-  }, [slideId]);
+  }, [slideId, refresh]);
 
   useEffect(() => {
     if (!available || !import.meta.hot) return;

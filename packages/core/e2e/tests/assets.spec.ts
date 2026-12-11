@@ -28,3 +28,59 @@ test.describe('asset manager', () => {
     await expect(page.getByText(ASSET, { exact: true })).toHaveCount(0);
   });
 });
+
+test('a stale slide refresh never replaces the global asset list', async ({ page }) => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started = false;
+  let delaySlideList = false;
+  function asset(name: string) {
+    return {
+      name,
+      url: '/unused-test-image.png',
+      size: 1,
+      createdAt: 1,
+      mtime: 1,
+      mime: 'image/png',
+      unused: true,
+    };
+  }
+  await page.route('**/__assets/edit-target', async (route) => {
+    if (delaySlideList) {
+      started = true;
+      await pending;
+    }
+    await route.fulfill({ json: { assets: [asset('slide-only.png')] } });
+  });
+  await page.route('**/__assets/@global', (route) =>
+    route.fulfill({ json: { assets: [asset('global-only.png')] } }),
+  );
+  await page.goto('/s/edit-target?view=assets');
+  await expect(page.getByText('slide-only.png', { exact: true })).toBeVisible();
+
+  delaySlideList = true;
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      new CustomEvent('open-slide:bundled-slide-changed', {
+        detail: { slideIds: ['edit-target'] },
+      }),
+    );
+  });
+  await expect.poll(() => started).toBe(true);
+  const delayedResponse = page.waitForResponse('**/__assets/edit-target');
+  try {
+    await page.getByRole('tab', { name: 'Global', exact: true }).click();
+    await expect(page.getByText('global-only.png', { exact: true })).toBeVisible();
+  } finally {
+    release();
+  }
+  const response = await delayedResponse;
+  await response.finished();
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  await expect(page.getByText('global-only.png', { exact: true })).toBeVisible();
+  await expect(page.getByText('slide-only.png', { exact: true })).toHaveCount(0);
+});

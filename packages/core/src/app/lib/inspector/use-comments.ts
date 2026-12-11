@@ -13,6 +13,7 @@ export type SlideComment = {
   rect?: CommentRect;
   page?: number;
   target?: { line: number; column: number } | null;
+  targetRevision?: string;
 };
 
 export type AddCommentInput = {
@@ -96,8 +97,10 @@ export function useComments(slideId: string) {
     if (!import.meta.hot) return;
     const handler = () => refetch();
     import.meta.hot.on('vite:afterUpdate', handler);
+    window.addEventListener('open-slide:bundled-slide-changed', handler);
     return () => {
       import.meta.hot?.off('vite:afterUpdate', handler);
+      window.removeEventListener('open-slide:bundled-slide-changed', handler);
     };
   }, [refetch]);
 
