@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenSlide · Live editor actions</title>
+<style>
+  :root { color-scheme: dark; font: 15px/1.45 system-ui, sans-serif; background: #171a1a; color: #edf3ef; }
+  body { margin: 0 auto; max-width: 1500px; padding: 18px clamp(12px, 3vw, 34px); }
+  h1 { font-size: 25px; margin: 0; }
+  p { margin: 5px 0 12px; color: #c4d6d1; }
+  button { background: #9cd7ce; color: #13282d; border: 0; border-radius: 6px; padding: 8px 14px; font: 600 14px system-ui; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: wait; }
+  label { display: inline-flex; gap: 6px; align-items: center; }
+  .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+  .clients { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  h2 { font-size: 15px; margin: 10px 0 6px; }
+  iframe { display: block; box-sizing: border-box; width: 100%; height: max(390px, 65vh); border: 1px solid #475453; border-radius: 8px; background: #202726; }
+  #result { margin: 12px 0 0; min-height: 24px; font-variant-numeric: tabular-nums; }
+  #trace { font: 12px/1.5 ui-monospace, monospace; overflow-wrap: anywhere; white-space: pre-wrap; color: #c4d6d1; margin-bottom: 12px; }
+  #stress, #fresh { font-variant-numeric: tabular-nums; color: #c4d6d1; margin-bottom: 6px; }
+  @media (max-width: 720px) { .clients { grid-template-columns: 1fr; } iframe { height: 400px; } }
+</style>
+<main>
+  <h1>OpenSlide · Live editor actions</h1>
+  <p>Edit the author’s headline and save, or send an example action through the same save endpoint.</p>
+  <div class="controls">
+    <button id="example" type="button" disabled>Commit example edit</button>
+    <button id="run" type="button" disabled>Run 120 edits at 1 Hz</button>
+    <button id="open-fresh" type="button" disabled>Reopen Peer</button>
+    <button id="checksum" type="button" disabled>Run asset checksums</button>
+  </div>
+  <div id="result" role="status" aria-live="polite">Waiting for both clients…</div>
+  <div id="trace"></div>
+  <div id="stress" role="status" aria-live="off"></div>
+  <div id="fresh" role="status"></div>
+  <div id="checksums" role="status"></div>
+  <div class="clients">
+    <section>
+      <h2>Author</h2>
+      <iframe id="author" title="Author's OpenSlide editor"></iframe>
+    </section>
+    <section>
+      <h2>Peer</h2>
+      <iframe id="peer" title="Peer OpenSlide editor"></iframe>
+    </section>
+  </div>
+</main>
+<script type="module">
+  const author = document.querySelector('#author');
+  const peer = document.querySelector('#peer');
+  const result = document.querySelector('#result');
+  const trace = document.querySelector('#trace');
+  const example = document.querySelector('#example');
+  const checksum = document.querySelector('#checksum');
+  const checksums = document.querySelector('#checksums');
+  const deck = '__CANARY_DECK__';
+  const run = document.querySelector('#run');
+  const stress = document.querySelector('#stress');
+  const openFresh = document.querySelector('#open-fresh');
+  const fresh = document.querySelector('#fresh');
+  const source = frame => frame.contentDocument?.querySelector('[data-slide-edit-id="headline"][data-slide-edit-revision]');
+  const visibleRevision = anchor => anchor?.getAttribute('data-slide-edit-visible-revision')
+    ?? anchor?.getAttribute('data-slide-edit-revision');
+  const eventName = 'open-slide:editor-actions-applied';
+  const ackEventName = 'open-slide:editor-actions-acknowledged';
+  const connected = frame => frame.contentDocument?.documentElement.getAttribute('data-open-slide-editor-client');
+  const clock = frame => frame.contentWindow.performance;
+  const now = frame => clock(frame).timeOrigin + clock(frame).now();
+  const requestTime = (entry, frame, field) => clock(frame).timeOrigin + entry[field];
+  const isSave = entry => /\/__edit(?:\/batch)?$/.test(new URL(entry.name).pathname);
+  const isPatch = entry => /\/hmr_patch_\d+\.js$/.test(new URL(entry.name).pathname);
+  let peerDoc = null;
+  let reloads = 0;
+  let lastAction = null;
+  let measuredAnAction = false;
+  let exampleNumber = 0;
+  let busy = false;
+  let test = null;
+  const testCount = 120;
+
+  function showMeasurements() {
+    if (!lastAction) return;
+    const { revision, actions, appliedAt, authorStart } = lastAction;
+    const saved = [...clock(author).getEntriesByType('resource')].reverse()
+      .find(entry => isSave(entry) && requestTime(entry, author, 'startTime') <= appliedAt);
+    const start = authorStart ?? (saved && requestTime(saved, author, 'startTime'));
+    const elapsed = start ? ` in ${Math.round(appliedAt - start)} ms` : '';
+    const patch = clock(peer).getEntriesByType('resource')
+      .find(entry => isPatch(entry) && requestTime(entry, peer, 'responseEnd') >= (start ?? appliedAt));
+    const compiled = source(peer)?.getAttribute('data-slide-edit-revision') === revision;
+    const details = [`${actions.length} saved editor action${actions.length === 1 ? '' : 's'}`];
+    if (patch) {
+      const difference = Math.round(requestTime(patch, peer, 'responseEnd') - appliedAt);
+      details.push(difference >= 0 ? `Vite patch arrived ${difference} ms later` : `Vite patch arrived ${-difference} ms earlier`);
+    } else if (!compiled) details.push('Vite build deferred');
+    details.push(compiled ? 'Saved source reconciled' : 'Broadcast visible');
+    details.push(`Peer reloads: ${reloads}`);
+    trace.textContent = details.join(' · ');
+    if (!test?.running) result.textContent = `Peer applied the saved edit${elapsed} over WebSocket.`;
+  }
+
+  function watch(frame) {
+    frame.addEventListener('load', () => {
+      if (frame === author) {
+        frame.contentWindow.addEventListener(eventName, event => {
+          const sample = test?.samples.get(event.detail.actions.find(action => action.kind === 'set-text')?.value);
+          if (sample) sample.authorReplay = true;
+        });
+      }
+      if (frame === peer) {
+        if (measuredAnAction && peerDoc !== frame.contentDocument) reloads++;
+        peerDoc = frame.contentDocument;
+        frame.contentWindow.addEventListener(eventName, event => {
+          const { revision, actions } = event.detail;
+          measuredAnAction = true;
+          const appliedAt = now(peer);
+          const timed = recordStressEdit('broadcast', appliedAt, revision, actions);
+          lastAction = { revision, actions, appliedAt, authorStart: timed?.start ?? (busy ? exampleStarted : undefined) };
+          showMeasurements();
+        });
+      }
+      const PerfObserver = frame.contentWindow.PerformanceObserver;
+      new PerfObserver(showMeasurements).observe({ type: 'resource' });
+      new MutationObserver(() => {
+        if (frame === peer) recordStressEdit('compiled', now(peer));
+        showMeasurements();
+      }).observe(frame.contentDocument.documentElement, {
+        childList: true, characterData: true, subtree: true,
+        attributeFilter: ['data-slide-edit-revision', 'style'],
+      });
+    });
+  }
+
+  watch(author);
+  watch(peer);
+  author.src = '/s/' + deck;
+  peer.src = '/s/' + deck;
+  function checkReady() {
+    const ready = Boolean(source(author) && source(peer) && connected(author) && connected(peer));
+    example.disabled = busy || test?.running || !ready;
+    run.disabled = busy || test?.running || !ready;
+    openFresh.disabled = busy || test?.running || !ready;
+    checksum.disabled = busy || test?.running || !source(author);
+    if (ready && !lastAction && !test) result.textContent = 'Both clients are ready.';
+  }
+  setInterval(checkReady, 250);
+
+  async function saveHeadline(value, color) {
+    const anchor = source(author);
+    if (!anchor) throw new Error('The author’s slide is unavailable.');
+    const [line, column] = anchor.getAttribute('data-slide-loc').split(':').map(Number);
+    const editorClientId = connected(author);
+    if (!editorClientId) throw new Error('The author’s relay connection is unavailable.');
+    const authorWindow = author.contentWindow;
+    const previousText = anchor.textContent;
+    const previousColor = anchor.style.color;
+    const baseRevision = visibleRevision(anchor);
+    anchor.firstChild.data = value;
+    anchor.style.color = color;
+    try {
+      const response = await authorWindow.fetch('/__edit/batch', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        signal: AbortSignal.timeout(10000),
+        body: JSON.stringify({ slideId: deck, baseRevision, editorClientId, edits: [{
+          line, column, editorTarget: anchor.getAttribute('data-slide-edit-id'), ops: [
+            { kind: 'set-text', prevText: previousText, value },
+            { kind: 'set-style', key: 'color', value: color },
+          ],
+        }] }),
+      });
+      const saved = await response.json();
+      if (!response.ok || !saved.changed || !saved.results.every(item => item.ok)) {
+        throw new Error(saved.error ?? saved.results?.[0]?.error ?? 'The action did not change the slide.');
+      }
+      authorWindow.dispatchEvent(new authorWindow.CustomEvent(ackEventName, { detail: saved.editorActions }));
+    } catch (error) {
+      if (anchor.isConnected && anchor.textContent === value) {
+        anchor.firstChild.data = previousText;
+        anchor.style.color = previousColor;
+      }
+      throw error;
+    }
+  }
+
+  let exampleStarted;
+  example.addEventListener('click', async () => {
+    const anchor = source(author);
+    if (!anchor) return;
+    const lastExample = /^Shared edit (\d+)$/.exec(anchor.textContent);
+    exampleNumber = Math.max(exampleNumber, Number(lastExample?.[1] ?? 0)) + 1;
+    const value = `Shared edit ${exampleNumber}`;
+    const color = ['#9cd7ce', '#ffcf93', '#d0b9ff'][exampleNumber % 3];
+    lastAction = null;
+    busy = true;
+    example.disabled = true;
+    result.textContent = 'Saving the editor action…';
+    try {
+      exampleStarted = now(author);
+      await saveHeadline(value, color);
+      if (!lastAction) result.textContent = 'Saved. Waiting for the peer’s WebSocket event…';
+    } catch (error) {
+      result.textContent = error.message;
+    } finally {
+      busy = false;
+      checkReady();
+    }
+  });
+
+  const readMetrics = () => fetch('/__actions/metrics', { cache: 'no-store' }).then(res => res.json());
+  const percentile = (values, ratio) => values[Math.ceil(values.length * ratio) - 1]?.toFixed(1) ?? '—';
+
+  function recordStressEdit(via, time, revision, actions) {
+    if (!test?.running) return;
+    const anchor = source(peer);
+    const sample = test.samples.get(anchor?.textContent);
+    if (!sample || anchor.style.color !== sample.expectedColor) return;
+    if (via === 'broadcast') {
+      if (!actions.some(action => action.kind === 'set-text' && action.value === sample.text)) return;
+      if (anchor.getAttribute('data-slide-edit-revision') === revision) return;
+      sample.broadcast ??= time - sample.start;
+    }
+    if (sample.first === undefined) sample.first = via;
+    showStress();
+    return sample;
+  }
+
+  function showStress() {
+    const samples = [...test.samples.values()];
+    const broadcast = samples.filter(sample => sample.first === 'broadcast');
+    const compiled = samples.filter(sample => sample.first === 'compiled').length;
+    const rejected = samples.filter(sample => sample.error).length;
+    const authorReplays = samples.filter(sample => sample.authorReplay).length;
+    const latencies = broadcast.map(sample => sample.broadcast).sort((a, b) => a - b);
+    const peerRequests = clock(peer).getEntriesByType('resource')
+      .filter(entry => isPatch(entry) && requestTime(entry, peer, 'startTime') >= test.started).length;
+    const state = test.running ? 'Running at 1 Hz' : 'Complete';
+    const transforms = test.after ? test.after.slideTransforms - test.before.slideTransforms : '…';
+    stress.textContent = `${state} · ${samples.length}/${testCount} saves sent · ${broadcast.length} broadcast-first · ${compiled} compiled-first · ${samples.length - broadcast.length - compiled - rejected} unobserved · ${rejected} save errors` +
+      ` · peer latency p50 ${percentile(latencies, 0.50)} / p95 ${percentile(latencies, 0.95)} / p99 ${percentile(latencies, 0.99)} / max ${percentile(latencies, 1)} ms` +
+      ` · ${skipped} loopbacks filtered by the relay · ${delivered} relay deliveries · ${authorReplays} author broadcast replays` +
+      ` · ${peerRequests} peer JS patches · ${transforms} Vite slide transforms · ${reloads - test.reloads} peer reloads · longest send gap ${Math.round(test.maxGap)} ms`;
+  }
+
+  async function stressTick() {
+    const start = now(author);
+    if (test.last !== undefined) test.maxGap = Math.max(test.maxGap, start - test.last);
+    test.last = start;
+    const index = test.samples.size;
+    const text = `Stress edit ${test.seed}-${index + 1}`;
+    const color = ['#75e1a5', '#ffad8f', '#accbff'][index % 3];
+    const probe = document.createElement('span');
+    probe.style.color = color;
+    const sample = { start, text, expectedColor: probe.style.color };
+    test.samples.set(text, sample);
+    showStress();
+    try { await saveHeadline(text, color); }
+    catch (error) { sample.error = error.message; }
+    showStress();
+  }
+
+  run.addEventListener('click', async () => {
+    busy = true;
+    checkReady();
+    try {
+      const before = await readMetrics();
+      clock(peer).setResourceTimingBufferSize(2000);
+      const started = now(author);
+      test = { running: true, samples: new Map(), before, started, reloads, maxGap: 0, seed: Date.now().toString(36).slice(-4) };
+      result.textContent = 'Saving one text and color edit per second.';
+      fresh.textContent = '';
+      busy = false;
+      checkReady();
+      await new Promise(resolve => {
+        const timer = setInterval(() => {
+          if (test.samples.size + 1 < testCount) void stressTick();
+          else {
+            clearInterval(timer);
+            Promise.resolve(stressTick()).then(resolve);
+          }
+        }, 1000);
+        void stressTick();
+      });
+      await new Promise(resolve => setTimeout(resolve, 2700));
+      test.after = await readMetrics();
+      test.running = false;
+      result.textContent = test.after.pendingBuild ? 'Complete. The latest source is saved and its Vite build is deferred.' : 'Complete. The latest source is in the compiled deck.';
+      showStress();
+    } catch (error) {
+      result.textContent = error.message;
+      if (test) test.running = false;
+    } finally {
+      busy = false;
+      checkReady();
+    }
+  });
+
+  openFresh.addEventListener('click', async () => {
+    const expected = visibleRevision(source(author));
+    if (!expected) return;
+    const before = await readMetrics();
+    const started = performance.now();
+    busy = true;
+    checkReady();
+    fresh.textContent = 'Opening a new peer document with the latest saved source…';
+    peer.contentWindow.location.reload();
+    for (let tries = 0; tries < 200; tries++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      if (source(peer)?.getAttribute('data-slide-edit-revision') !== expected) continue;
+      const after = await readMetrics();
+      fresh.textContent = `Fresh Peer rendered the latest compiled revision in ${Math.round(performance.now() - started)} ms · ${after.slideTransforms - before.slideTransforms} Vite slide transforms on reopen`;
+      busy = false;
+      checkReady();
+      return;
+    }
+    fresh.textContent = 'The new peer did not render the expected compiled revision.';
+    busy = false;
+    checkReady();
+  });
+  async function hashAsset(url) {
+    const response = await fetch(url, { cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000) });
+    if (!response.ok || !/(java|ecma)script/i.test(response.headers.get('content-type') ?? '')) {
+      void response.body?.cancel();
+      throw new Error('Expected JavaScript, got HTTP ' + response.status);
+    }
+    const bytes = await response.arrayBuffer();
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    const advertised = response.headers.get('content-digest')?.match(/sha-256=:([^:]+):/i)?.[1];
+    return {
+      bytes: bytes.byteLength,
+      hash: Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join(''),
+      digestMatches: advertised === undefined ? undefined : advertised === btoa(String.fromCharCode(...digest)),
+    };
+  }
+
+  checksum.addEventListener('click', async () => {
+    busy = true;
+    checkReady();
+    checksums.textContent = 'Checking the JavaScript served to the author…';
+    try {
+      const scripts = [...author.contentDocument.querySelectorAll('script[type="module"][src]')]
+        .map(script => new URL(script.src));
+      const resources = clock(author).getEntriesByType('resource').map(entry => new URL(entry.name));
+      const original = resources.filter(url => url.pathname.endsWith('/node_modules/.vite/deps/@dnd-kit_utilities.js'));
+      const targets = [...new Set([...scripts, ...original]
+        .filter(url => url.origin === location.origin)
+        .map(url => url.href))];
+      if (targets.length === 0) throw new Error('The editor has not loaded any script entry points.');
+      const results = [];
+      for (const href of targets) {
+        const first = await hashAsset(href);
+        const count = Math.min(20, Math.max(1, Math.floor((128 * 1024 * 1024) / (40 * first.bytes))));
+        let attempted = 0;
+        let valid = 0;
+        let advertised = 0;
+        let mismatches = 0;
+        const hashes = new Set();
+        for (let round = 0; round < count; round++) {
+          const batch = await Promise.allSettled(Array.from({ length: 40 }, () => hashAsset(href)));
+          attempted += batch.length;
+          for (const entry of batch) {
+            if (entry.status !== 'fulfilled') continue;
+            valid++;
+            hashes.add(entry.value.hash);
+            if (entry.value.digestMatches !== undefined) advertised++;
+            if (entry.value.hash !== first.hash || entry.value.digestMatches === false) mismatches++;
+          }
+          if (batch.some(entry => entry.status === 'rejected')) break;
+        }
+        results.push(new URL(href).pathname + ': ' + valid + '/' + attempted + ' JavaScript responses, ' +
+          hashes.size + ' distinct hashes, ' + mismatches + ' mismatches, ' + advertised + ' Content-Digest headers, first SHA-256 ' + first.hash + '.');
+      }
+      if (!original.length) results.push('The original Vite dependency was not requested on this bundled page.');
+      checksums.textContent = results.join(' ');
+    } catch (error) {
+      checksums.textContent = error.message;
+    } finally {
+      busy = false;
+      checkReady();
+    }
+  });
+</script>
+</html>

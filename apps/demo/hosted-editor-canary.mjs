@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { cp, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -19,8 +19,25 @@ const authoringSource = path.join(workspace, 'slides');
 const servedSlides = await mkdtemp(path.join(tmpdir(), 'open-slide-canary-'));
 const actor = new AsyncLocalStorage();
 
-await mkdir(authoringSource, { recursive: true });
+const deckDirectory = path.join(authoringSource, deck);
+const authorFile = path.join(deckDirectory, 'index.tsx');
+const compiledFile = path.join(servedSlides, deck, 'index.tsx');
+await mkdir(deckDirectory, { recursive: true });
+try {
+  await writeFile(
+    authorFile,
+    await readFile(new URL('./hosted-editor-canary-deck.tsx', import.meta.url)),
+    { flag: 'wx' },
+  );
+} catch (error) {
+  if (error.code !== 'EEXIST') throw error;
+}
 await cp(authoringSource, servedSlides, { recursive: true });
+
+const consoleHtml = (
+  await readFile(new URL('./hosted-editor-console.html', import.meta.url), 'utf8')
+).replaceAll('__CANARY_DECK__', deck);
+let slideTransforms = 0;
 
 const config = await createViteConfig({
   userCwd: workspace,
@@ -51,12 +68,40 @@ config.plugins = [
   {
     name: 'buttons-host-editor-identity',
     enforce: 'pre',
+    transform(_source, id) {
+      if (id.split('?')[0] === compiledFile) slideTransforms++;
+    },
     configureServer(server) {
       server.middlewares.use((request, _response, next) => {
         const member = request.headers['x-buttons-member'];
         // The app has no public port. The registry strips the incoming header and
         // supplies this value from the authorized hosted-app session.
         actor.run(typeof member === 'string' && member.length > 0 ? member : undefined, next);
+      });
+      server.middlewares.use(async (request, response, next) => {
+        const url = new URL(request.url ?? '/', 'http://localhost');
+        if (url.pathname !== '/__actions' && url.pathname !== '/__actions/metrics') return next();
+        response.setHeader('Cache-Control', 'private, no-store');
+        if (!actor.getStore() || request.method !== 'GET') {
+          response.statusCode = actor.getStore() ? 405 : 403;
+          return response.end();
+        }
+        if (url.pathname === '/__actions') {
+          response.setHeader('Content-Type', 'text/html; charset=utf-8');
+          return response.end(consoleHtml);
+        }
+        try {
+          const [saved, compiled] = await Promise.all([
+            readFile(authorFile),
+            readFile(compiledFile),
+          ]);
+          response.setHeader('Content-Type', 'application/json');
+          return response.end(
+            JSON.stringify({ slideTransforms, pendingBuild: !saved.equals(compiled) }),
+          );
+        } catch (error) {
+          next(error);
+        }
       });
     },
   },
