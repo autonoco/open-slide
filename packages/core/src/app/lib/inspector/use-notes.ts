@@ -115,6 +115,7 @@ async function sendNotes(target: Target, text: string): Promise<WriteResult> {
   const ctl = new AbortController();
   const entry = { ctl };
   inflight.set(key, entry);
+  const editorClientId = editorActionClientId();
   try {
     const res = await fetch('/__notes', {
       method: 'PUT',
@@ -124,7 +125,7 @@ async function sendNotes(target: Target, text: string): Promise<WriteResult> {
         index: slot.index,
         text,
         layout,
-        editorClientId: editorActionClientId(),
+        editorClientId,
       }),
       signal: ctl.signal,
     });
@@ -132,7 +133,7 @@ async function sendNotes(target: Target, text: string): Promise<WriteResult> {
       error?: string;
       layout?: unknown;
     };
-    if (res.ok) acknowledgeEditorActions(body.editorActions);
+    if (res.ok) acknowledgeEditorActions(body.editorActions, editorClientId);
     if (inflight.get(key) !== entry) return { kind: 'skipped' };
     // Refused because the page list changed on disk outside a page change made
     // here; the text stays unsaved and its next save targets the list now on disk.

@@ -40,6 +40,7 @@ let vite: ViteDevServer | undefined;
 let http: Server | undefined;
 let origin: string;
 const relay = vi.fn<EditorActionRelay>();
+const editorClientId = 'a'.repeat(32);
 
 async function writeFixture(directory: string, id = slideId): Promise<string> {
   const folder = path.join(root, directory, id);
@@ -155,7 +156,11 @@ describe('lazy editor source and revisions', () => {
   });
 
   it('only publishes on a document open initiated by the user or the editor origin', async () => {
-    const saved = await jsonRequest('/__notes', { index: 0, text: 'Pending source' }, 'PUT');
+    const saved = await jsonRequest(
+      '/__notes',
+      { index: 0, text: 'Pending source', editorClientId },
+      'PUT',
+    );
     expect(saved.ok).toBe(true);
     const headers = { accept: 'text/html' };
     for (const site of [undefined, 'cross-site', 'same-site']) {
@@ -174,10 +179,18 @@ describe('lazy editor source and revisions', () => {
   });
 
   it('keeps saved speaker notes when the next client opens the deck', async () => {
-    const saved = await jsonRequest('/__notes', { index: 0, text: 'Preserve this note.' }, 'PUT');
+    const saved = await jsonRequest(
+      '/__notes',
+      { index: 0, text: 'Preserve this note.', editorClientId },
+      'PUT',
+    );
     expect(saved.status).toBe(200);
-    await expect(saved.json()).resolves.toEqual({ ok: true, changed: true });
     const source = await readFile(authoring, 'utf8');
+    await expect(saved.json()).resolves.toMatchObject({
+      ok: true,
+      changed: true,
+      editorActions: { editorClientId, revision: revisionOf(source), actions: [] },
+    });
     expect(source).toContain('Preserve this note.');
     expect(await readFile(compiled, 'utf8')).toBe(initial);
 
@@ -194,6 +207,7 @@ describe('lazy editor source and revisions', () => {
     const originalRevision = revisionOf(initial);
     const edit = await jsonRequest('/__edit/batch', {
       baseRevision: originalRevision,
+      editorClientId,
       edits: [
         {
           line: 3,
@@ -1343,6 +1357,38 @@ describe('lazy editor source and revisions', () => {
     expect(await readFile(authoring, 'utf8')).toBe(initial);
   });
 
+  it('lists the other retirements when one compiled entry cannot be inspected', async () => {
+    const retiredRoot = path.join(root, 'compiled', '.open-slide-retired');
+    await writeFixture('compiled/.open-slide-retired');
+    await writeFixture('compiled/.open-slide-retired', 'cleanable');
+    const lstat = fs.lstat;
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation(async (filename, options) => {
+      if (filename === compiled) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
+      return lstat(filename, options);
+    });
+    try {
+      const list = await fetch(new URL('/__slides/retirements', origin));
+      expect(list.status).toBe(200);
+      await expect(list.json()).resolves.toEqual({
+        retirements: expect.arrayContaining([
+          { slideId, kind: 'unavailable', retirementRevision: retiredRevision() },
+          {
+            slideId: 'cleanable',
+            kind: 'cleanup',
+            retirementRevision: editorSourceRevision(
+              'cleanable',
+              editorSlideInstance(retiredRoot, 'cleanable'),
+            ),
+          },
+        ]),
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('keeps a replacement retirement reserved until its folder assignment is cleared', async () => {
     const retired = path.join(root, 'compiled', '.open-slide-retired', slideId);
     const remove = fs.rm;
@@ -1447,7 +1493,7 @@ describe('lazy editor source and revisions', () => {
       line: 3,
       column: 4,
       editorTarget: 'headline',
-      editorClientId: 'a'.repeat(32),
+      editorClientId,
       ops: [{ kind: 'set-text', value: 'Still saved' }],
     });
     expect(response.status).toBe(200);
@@ -1461,6 +1507,47 @@ describe('lazy editor source and revisions', () => {
     expect(saved).toContain('Still saved');
     expect(await readFile(compiled, 'utf8')).toBe(saved);
   });
+
+  it.each(['edit', 'batch', 'notes'] as const)(
+    'publishes a %s save when the author has no relay client ID',
+    async (kind) => {
+      const edit = {
+        line: 3,
+        column: 4,
+        editorTarget: 'headline',
+        ops: [{ kind: 'set-text', value: 'Saved without an open socket' }],
+      };
+      const baseRevision = revisionOf(initial);
+      const request =
+        kind === 'notes'
+          ? jsonRequest('/__notes', { index: 0, text: 'Saved without an open socket' }, 'PUT')
+          : kind === 'batch'
+            ? jsonRequest('/__edit/batch', { baseRevision, edits: [edit] })
+            : jsonRequest('/__edit', { baseRevision, ...edit });
+      const response = await request;
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body).toMatchObject({ ok: true, changed: true, published: true });
+      expect(body).not.toHaveProperty('editorActions');
+      expect(relay).not.toHaveBeenCalled();
+      const served = await readFile(compiled, 'utf8');
+      expect(served).toContain('Saved without an open socket');
+      expect(served).toBe(await readFile(authoring, 'utf8'));
+
+      const next = await jsonRequest('/__edit', {
+        ...edit,
+        baseRevision: revisionOf(served),
+        editorClientId,
+        ops: [{ kind: 'set-text', value: 'Saved after connecting' }],
+      });
+      expect(next.status).toBe(200);
+      await expect(next.json()).resolves.toMatchObject({
+        changed: true,
+        editorActions: { editorClientId, baseRevision: revisionOf(served) },
+      });
+      expect(await readFile(compiled, 'utf8')).toBe(served);
+    },
+  );
 
   it.each(['edit', 'batch', 'notes'])(
     'reports a saved %s while publication is pending',
@@ -1479,11 +1566,15 @@ describe('lazy editor source and revisions', () => {
       };
       const envelope = {
         baseRevision: revisionOf(initial),
-        editorClientId: 'a'.repeat(32),
+        editorClientId,
       };
       try {
         const response = await (kind === 'notes'
-          ? jsonRequest('/__notes', { index: 0, text: 'Saved pending publication' }, 'PUT')
+          ? jsonRequest(
+              '/__notes',
+              { index: 0, text: 'Saved pending publication', editorClientId },
+              'PUT',
+            )
           : kind === 'batch'
             ? jsonRequest('/__edit/batch', { ...envelope, edits: [edit] })
             : jsonRequest('/__edit', { ...envelope, ...edit }));
@@ -1516,9 +1607,17 @@ describe('lazy editor source and revisions', () => {
       begin(signal);
       return new Promise(() => {});
     });
-    const notes = jsonRequest('/__notes', { index: 0, text: 'Saved through timeout' }, 'PUT');
+    const notes = jsonRequest(
+      '/__notes',
+      { index: 0, text: 'Saved through timeout', editorClientId },
+      'PUT',
+    );
     const signal = await started;
-    const next = jsonRequest('/__notes', { index: 1, text: 'Saved behind the first' }, 'PUT');
+    const next = jsonRequest(
+      '/__notes',
+      { index: 1, text: 'Saved behind the first', editorClientId },
+      'PUT',
+    );
     const [first, second] = await Promise.all([notes, next]);
     expect(first.status).toBe(200);
     expect(second.status).toBe(200);
@@ -1528,7 +1627,11 @@ describe('lazy editor source and revisions', () => {
       published: true,
       publicationOrder: expect.any(Number),
     });
-    await expect(second.json()).resolves.toEqual({ ok: true, changed: true });
+    await expect(second.json()).resolves.toMatchObject({
+      ok: true,
+      changed: true,
+      editorActions: { editorClientId },
+    });
     expect(signal.aborted).toBe(true);
     const saved = await readFile(authoring, 'utf8');
     expect(saved).toContain('Saved through timeout');

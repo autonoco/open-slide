@@ -120,6 +120,7 @@ export function useEditor(slideId: string) {
         return;
       }
       const address = editAddresses([{ line, column, ops }]);
+      const editorClientId = address.baseRevision ? editorActionClientId() : undefined;
       const res = await fetch('/__edit', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -127,7 +128,7 @@ export function useEditor(slideId: string) {
           slideId,
           ...address.edits[0],
           baseRevision: address.baseRevision,
-          editorClientId: address.baseRevision ? editorActionClientId() : undefined,
+          editorClientId,
         }),
       });
       const body = (await res.json().catch(() => ({}))) as EditorSaveDelivery & {
@@ -140,7 +141,7 @@ export function useEditor(slideId: string) {
       if (body.changed === false) {
         throw new NoOpEditError();
       }
-      acknowledgeEditorActions(body.editorActions);
+      acknowledgeEditorActions(body.editorActions, editorClientId);
       offerSlidePublication(slideId, 'Edits saved. Publication is pending.', body);
     },
     [slideId],
@@ -161,6 +162,7 @@ export function useEditor(slideId: string) {
         return { results: await saveWorkerEdits(slideId, edits as Edit[]) };
       }
       const address = editAddresses(edits);
+      const editorClientId = address.baseRevision ? editorActionClientId() : undefined;
       const res = await fetch('/__edit/batch', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -168,7 +170,7 @@ export function useEditor(slideId: string) {
           slideId,
           ...address,
           ...options,
-          editorClientId: address.baseRevision ? editorActionClientId() : undefined,
+          editorClientId,
         }),
       });
       const body = (await res.json().catch(() => ({}))) as Partial<BatchResponse> &
@@ -176,7 +178,7 @@ export function useEditor(slideId: string) {
       if (!res.ok) {
         throw new Error(body.error ?? `POST /__edit/batch → ${res.status}`);
       }
-      acknowledgeEditorActions(body.editorActions);
+      acknowledgeEditorActions(body.editorActions, editorClientId);
       offerSlidePublication(slideId, 'Edits saved. Publication is pending.', body);
       return {
         results: body.results ?? [],

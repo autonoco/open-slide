@@ -63,16 +63,14 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     return instance ? editorSourceRevision(slideId, instance) : undefined;
   }
 
-  async function listRetirements() {
+  async function listRetiredSlideIds() {
     const entries = await fs.readdir(retiredRoot, { withFileTypes: true }).catch((error) => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
       throw error;
     });
-    return entries.flatMap((entry) => {
-      if (!entry.isDirectory() || !SLIDE_ID_RE.test(entry.name)) return [];
-      const retirementRevision = retiredRevision(entry.name);
-      return retirementRevision ? [{ slideId: entry.name, retirementRevision }] : [];
-    });
+    return entries
+      .filter((entry) => entry.isDirectory() && SLIDE_ID_RE.test(entry.name))
+      .map((entry) => entry.name);
   }
 
   function removeRetired(slideId: string) {
@@ -264,7 +262,7 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     readPublished,
     retirePublished,
     retiredRevision,
-    listRetirements,
+    listRetiredSlideIds,
     removeRetired,
     publish,
     publishSaved,

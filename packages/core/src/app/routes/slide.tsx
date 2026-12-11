@@ -335,18 +335,22 @@ export function Slide() {
   // Waiting for note writes must not let a page command retarget a changed layout.
   const changePages = useCallback(
     (plan: (order: number[]) => PagePlan | null) => {
-      const previous = deckRef.current;
-      const { pages: before, layout: visibleLayout } = previous;
+      const clicked = deckRef.current;
+      const { pages: before, layout: visibleLayout } = clicked;
       const next = plan(before.map((_, i) => i));
-      if (!next || previous.slideId !== slideId) return Promise.resolve(false);
+      if (!next || clicked.slideId !== slideId) return Promise.resolve(false);
       return changeNotesPages(slideId, () => {
-        const current = deckRef.current;
+        const previous = deckRef.current;
         if (routedRef.current !== slideId) return null;
-        if (current.pages !== before || current.layout !== visibleLayout) {
+        const layoutChanged =
+          visibleLayout === undefined
+            ? previous.pages !== before
+            : previous.layout !== visibleLayout;
+        if (layoutChanged) {
           throw new PageChangeRejected('The page layout changed. Try again on the current pages.');
         }
         const at = indexRef.current;
-        const moved = next.order.map((i) => before[i] ?? PendingPage);
+        const moved = next.order.map((i) => previous.pages[i] ?? PendingPage);
         const position = next.order.indexOf(at);
         const nextIndex = position < 0 ? Math.min(at, next.order.length - 1) : position;
         return {

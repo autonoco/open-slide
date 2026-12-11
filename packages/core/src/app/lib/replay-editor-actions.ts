@@ -20,8 +20,13 @@ export function editorActionClientId(): string | undefined {
     : (document.documentElement.getAttribute(EDITOR_ACTION_CLIENT_ATTR) ?? undefined);
 }
 
-export function acknowledgeEditorActions(update: EditorActions | undefined): void {
-  if (update) window.dispatchEvent(new CustomEvent(EDITOR_ACTION_ACK_EVENT, { detail: update }));
+export function acknowledgeEditorActions(
+  update: EditorActions | undefined,
+  requestClientId: string | undefined,
+): void {
+  if (update && requestClientId && update.editorClientId === requestClientId) {
+    window.dispatchEvent(new CustomEvent(EDITOR_ACTION_ACK_EVENT, { detail: update }));
+  }
 }
 
 function planAction(element: HTMLElement, action: EditorAction): (() => void) | null {
@@ -125,7 +130,7 @@ export function installEditorActionReplay(hot: NonNullable<ImportMeta['hot']>) {
 
   function onAcknowledgement(event: Event) {
     const { detail } = event as CustomEvent<EditorActions>;
-    if (detail?.editorClientId && detail.editorClientId === editorActionClientId()) {
+    if (detail) {
       receipts.add(detail);
       remember(detail, false);
     }

@@ -26,7 +26,8 @@ export function offerSlidePublication(
       duration: Infinity,
       action: {
         label: 'Retry publication',
-        onClick: async () => {
+        onClick: async (event) => {
+          event.preventDefault();
           if (!stillPending()) return;
           try {
             const res = await fetch(`/__slides/${encodeURIComponent(slideId)}/publish`, {
@@ -39,7 +40,7 @@ export function offerSlidePublication(
               notices.set(slideId, { published: true, publicationOrder: result.publicationOrder });
               toast.warning(
                 'That saved revision has changed. Reopen the slide for the latest version.',
-                { id, duration: 8000 },
+                { id, action: undefined, duration: 8000 },
               );
               return;
             }
@@ -55,7 +56,7 @@ export function offerSlidePublication(
               published: true,
               publicationOrder: publicationOrder ?? result.publicationOrder,
             });
-            toast.success('Slide published.', { id, duration: 4000 });
+            toast.success('Slide published.', { id, action: undefined, duration: 4000 });
           } catch {
             if (stillPending()) show();
           }

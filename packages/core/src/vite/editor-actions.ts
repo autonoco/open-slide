@@ -24,6 +24,7 @@ export async function broadcastEditorActions(
   update: EditorActions,
   relay?: EditorActionRelay,
 ): Promise<EditorActions | undefined> {
+  if (relay && !update.editorClientId) return undefined;
   const sequence = (sequences.get(server) ?? 0) + 1;
   sequences.set(server, sequence);
   const message = { ...update, sequence };

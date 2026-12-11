@@ -83,25 +83,55 @@ async function duplicateSlideReq(slideId: string, newId?: string): Promise<strin
   return body.slideId;
 }
 
-type Retirement = {
+type RetryableRetirement = {
   slideId: string;
   retirementRevision: string;
   kind: 'cleanup' | 'deletion';
 };
+type Retirement =
+  | RetryableRetirement
+  | { slideId: string; retirementRevision?: string; kind: 'unavailable' };
 
-function retirementNoticeId(slideId: string, revision: string) {
+const retirementReads = new Set<Set<string>>();
+const retirementRetries = new Set<string>();
+
+function retirementKey(slideId: string, revision: string) {
   return `retirement:${slideId}:${revision}`;
 }
 
+function invalidateRetirementReads(slideId: string, revision: string) {
+  for (const stale of retirementReads) {
+    stale.add(retirementKey(slideId, revision));
+    stale.add(retirementKey(slideId, 'unavailable'));
+  }
+}
+
 async function showPendingRetirements() {
+  const stale = new Set<string>();
+  retirementReads.add(stale);
   try {
     const retirements = await requestJson<{ retirements: Retirement[] }>(
       'GET',
       '/__slides/retirements',
     );
-    for (const retirement of retirements.retirements) showRetirementNotice(retirement);
+    for (const retirement of retirements.retirements) {
+      const key = retirementKey(retirement.slideId, retirement.retirementRevision ?? 'unavailable');
+      if (stale.has(key)) continue;
+      if (retirement.kind === 'unavailable') {
+        toast.warning(
+          `Could not inspect retired slide "${retirement.slideId}". Reopen the editor to try again.`,
+          {
+            id: retirementKey(retirement.slideId, 'unavailable'),
+          },
+        );
+      } else {
+        showRetirementNotice(retirement);
+      }
+    }
   } catch {
     // A dev server from before split-source editing has no retirement endpoint.
+  } finally {
+    retirementReads.delete(stale);
   }
 }
 
@@ -110,42 +140,41 @@ async function deleteSlideReq(slideId: string, retirementRevision?: string) {
   const target = retirementRevision
     ? `${path}?retirement=${encodeURIComponent(retirementRevision)}`
     : path;
-  try {
-    const res = await fetch(target, { method: 'DELETE' });
-    const result = (await res.json()) as {
-      error?: string;
-      retirementPending?: boolean;
-      cleanupPending?: boolean;
-      retirementRevision?: string;
-    };
-    if (res.status === 503 && result.retirementPending && result.retirementRevision) {
-      showRetirementNotice({
-        slideId,
-        kind: 'deletion',
-        retirementRevision: result.retirementRevision,
-      });
-      return;
-    }
-    if (retirementRevision && (res.ok || res.status === 409)) {
-      toast.dismiss(retirementNoticeId(slideId, retirementRevision));
-    }
-    if (!res.ok) throw new Error(result.error ?? `DELETE ${path} ${res.status}`);
-    if (result.cleanupPending && result.retirementRevision) {
-      showRetirementNotice({
-        slideId,
-        kind: 'cleanup',
-        retirementRevision: result.retirementRevision,
-      });
-    }
-  } catch (error) {
-    await showPendingRetirements();
-    throw error;
+  const res = await fetch(target, { method: 'DELETE' });
+  const result = (await res.json()) as {
+    error?: string;
+    retirementPending?: boolean;
+    cleanupPending?: boolean;
+    retirementRevision?: string;
+  };
+  if (res.status === 503 && result.retirementPending && result.retirementRevision) {
+    invalidateRetirementReads(slideId, result.retirementRevision);
+    showRetirementNotice({
+      slideId,
+      kind: 'deletion',
+      retirementRevision: result.retirementRevision,
+    });
+    return;
+  }
+  if (retirementRevision && (res.ok || res.status === 409)) {
+    invalidateRetirementReads(slideId, retirementRevision);
+    toast.dismiss(`${retirementKey(slideId, retirementRevision)}:deletion`);
+  }
+  if (!res.ok) throw new Error(result.error ?? `DELETE ${path} ${res.status}`);
+  if (result.cleanupPending && result.retirementRevision) {
+    invalidateRetirementReads(slideId, result.retirementRevision);
+    showRetirementNotice({
+      slideId,
+      kind: 'cleanup',
+      retirementRevision: result.retirementRevision,
+    });
   }
 }
 
-function showRetirementNotice(retirement: Retirement) {
+function showRetirementNotice(retirement: RetryableRetirement) {
   const { slideId, retirementRevision, kind } = retirement;
-  const id = retirementNoticeId(slideId, retirementRevision);
+  const key = retirementKey(slideId, retirementRevision);
+  const id = `${key}:${kind}`;
   const cleaning = kind === 'cleanup';
   toast.warning(
     cleaning
@@ -156,7 +185,10 @@ function showRetirementNotice(retirement: Retirement) {
       duration: Infinity,
       action: {
         label: cleaning ? 'Retry cleanup' : 'Retry deletion',
-        onClick: async () => {
+        onClick: async (event) => {
+          event.preventDefault();
+          if (retirementRetries.has(key)) return;
+          retirementRetries.add(key);
           try {
             if (!cleaning) {
               await deleteSlideReq(slideId, retirementRevision);
@@ -164,17 +196,17 @@ function showRetirementNotice(retirement: Retirement) {
             }
             const path = `/__slides/${encodeURIComponent(slideId)}/retired?revision=${encodeURIComponent(retirementRevision)}`;
             const res = await fetch(path, { method: 'DELETE' });
-            if (res.ok) {
-              toast.dismiss(id);
-            } else if (res.status === 409 || res.status === 404) {
-              toast.dismiss(id);
-              await showPendingRetirements();
-            } else {
+            if (!res.ok && res.status !== 409 && res.status !== 404) {
               throw new Error(`Cleanup failed (HTTP ${res.status}).`);
             }
+            invalidateRetirementReads(slideId, retirementRevision);
+            toast.dismiss(id);
+            if (!res.ok) await showPendingRetirements();
           } catch (error) {
             toast.error(String((error as Error).message));
             await showPendingRetirements();
+          } finally {
+            retirementRetries.delete(key);
           }
         },
       },
@@ -328,7 +360,12 @@ export function useFolders(): UseFoldersResult {
 
   const deleteSlide = useCallback(
     async (slideId: string) => {
-      await deleteSlideReq(slideId);
+      try {
+        await deleteSlideReq(slideId);
+      } catch (error) {
+        await showPendingRetirements();
+        throw error;
+      }
       await refresh();
     },
     [refresh],

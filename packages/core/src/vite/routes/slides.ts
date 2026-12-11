@@ -344,7 +344,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (!requestCheck.ok) return json(res, requestCheck.status, { error: requestCheck.error });
         if (!publication) return json(res, 200, { retirements: [] });
         return await lifecycle(async () => {
-          const pending = await source.listRetirements();
+          const pending = await source.listRetiredSlideIds();
           if (pending.length === 0) return json(res, 200, { retirements: [] });
           const manifest = await readManifest(ctx.manifestPath).catch((error) => {
             server.config.logger.warn(
@@ -353,16 +353,35 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             return null;
           });
           const retirements = [];
-          for (const item of pending) {
-            const entry = source.entry(item.slideId);
-            const live = path.join(ctx.slidesRoot, item.slideId);
-            if (!entry || (await pathExists(path.join(live, 'index.tsx')))) continue;
-            const deletionPending =
-              !manifest ||
-              Object.hasOwn(manifest.assignments, item.slideId) ||
-              (await pathExists(path.dirname(entry))) ||
-              (await pathExists(live));
-            retirements.push({ ...item, kind: deletionPending ? 'deletion' : 'cleanup' });
+          for (const slideId of pending) {
+            let retirementRevision: string | undefined;
+            try {
+              retirementRevision = source.retiredRevision(slideId);
+              const entry = source.entry(slideId);
+              const live = path.join(ctx.slidesRoot, slideId);
+              if (
+                !retirementRevision ||
+                !entry ||
+                (await pathExists(path.join(live, 'index.tsx')))
+              ) {
+                continue;
+              }
+              const deletionPending =
+                !manifest ||
+                Object.hasOwn(manifest.assignments, slideId) ||
+                (await pathExists(path.dirname(entry))) ||
+                (await pathExists(live));
+              retirements.push({
+                slideId,
+                retirementRevision,
+                kind: deletionPending ? 'deletion' : 'cleanup',
+              });
+            } catch (error) {
+              server.config.logger.warn(
+                `[open-slide] Could not inspect retirement for ${slideId}: ${String(error)}`,
+              );
+              retirements.push({ slideId, retirementRevision, kind: 'unavailable' });
+            }
           }
           return json(res, 200, { retirements });
         });

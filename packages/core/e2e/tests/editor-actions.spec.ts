@@ -26,7 +26,7 @@ test('a save receipt advances the revision without replacing a newer preview', a
         { kind: 'set-style', target: 'headline', key: 'color', before: 'red', value: 'blue' },
       ],
     };
-    acknowledgeEditorActions(receipt);
+    acknowledgeEditorActions(receipt, 'author');
     return {
       revision: anchor.getAttribute('data-slide-edit-visible-revision'),
       color: anchor.style.color,
@@ -279,6 +279,7 @@ test('a saved formatting edit offers publication retry without resaving the edit
   await expect(save).toHaveCount(0);
   await page.getByRole('button', { name: 'Retry publication' }).click();
   await expect(page.getByText('Slide published.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Retry publication' })).toHaveCount(0);
   expect(saves).toBe(1);
 });
 
@@ -438,6 +439,146 @@ test('a retired slide cleanup can be retried after reloading the editor', async 
   expect(cleaned).toBe(true);
 });
 
+test('a same-layout refresh preserves a queued page command and its rollback', async ({ page }) => {
+  await page.route('**/@id/__x00__virtual:open-slide/slides', async (route) => {
+    const response = await route.fetch();
+    const code = (await response.text()).replace(
+      'export async function loadSlide(id)',
+      'async function originalLoadSlide(id)',
+    );
+    await route.fulfill({
+      response,
+      body: `${code}
+        let refreshed = false;
+        const UpdatedPage = () => 'Refreshed headline';
+        window.addEventListener('open-slide:bundled-slide-changed', () => { refreshed = true });
+        export async function loadSlide(id) {
+          const slide = await originalLoadSlide(id);
+          if (id !== 'edit-target') return slide;
+          return {
+            ...slide,
+            default: refreshed ? [UpdatedPage] : slide.default,
+            __openSlideEditor: { layout: 'same-layout', revision: refreshed ? 'new' : 'old' },
+          };
+        }
+      `,
+    });
+  });
+  await openSlide(page, 'edit-target');
+  await expect(editorCanvas(page).getByText('Editable headline', { exact: true })).toBeVisible();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(/\/__notes\?slideId=edit-target$/, async (route) => {
+    await held;
+    await route.fulfill({ json: { layout: 'notes' } });
+  });
+  await page.route('**/__slides/edit-target/pages/0/add', (route) =>
+    route.fulfill({ status: 409, json: { error: 'Page save refused for the test' } }),
+  );
+  const notes = page.waitForRequest((req) => req.url().endsWith('/__notes?slideId=edit-target'));
+  await page.getByRole('button', { name: 'New page', exact: true }).click();
+  await notes;
+  const refreshed = editorCanvas(page).getByText('Refreshed headline', { exact: true });
+  try {
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent('open-slide:bundled-slide-changed', {
+          detail: { slideIds: ['edit-target'] },
+        }),
+      );
+    });
+    await expect(refreshed).toBeVisible();
+  } finally {
+    release();
+  }
+  await expect(page.getByText(/Page save refused for the test/)).toBeVisible();
+  await expect(refreshed).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Go to page 2', exact: true })).toHaveCount(0);
+});
+
+test('a delayed discovery result cannot reopen a completed retirement', async ({ page }) => {
+  const revision = 'a'.repeat(64);
+  const pending = {
+    slideId: 'retired-example',
+    kind: 'cleanup',
+    retirementRevision: revision,
+  };
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/__slides/retirements', async (route) =>
+    route.fulfill({ json: { retirements: [pending] } }),
+  );
+  await page.route(`**/__slides/retired-example/retired?revision=${revision}`, (route) =>
+    route.fulfill({ json: { ok: true } }),
+  );
+  await page.goto('/');
+  const cleanup = page.getByRole('button', { name: 'Retry cleanup', exact: true });
+  await expect(cleanup).toBeVisible();
+  await page.route('**/__slides/retirements', async (route) => {
+    await held;
+    await route.fulfill({
+      json: { retirements: [pending, { slideId: 'other-example', kind: 'unavailable' }] },
+    });
+  });
+  const discovery = page.waitForRequest('**/__slides/retirements');
+  try {
+    await page.getByRole('link', { name: 'Edit Target', exact: true }).click();
+    await discovery;
+    await cleanup.click();
+    await expect(cleanup).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(page.getByText(/Could not inspect retired slide "other-example"/)).toBeVisible();
+  await expect(cleanup).toHaveCount(0);
+});
+
+test('retirement keeps retry after an outage and advances from deletion to cleanup', async ({
+  page,
+}) => {
+  const revision = 'c'.repeat(64);
+  await page.route('**/__slides/retirements', (route) =>
+    route.fulfill({
+      json: {
+        retirements: [
+          { slideId: 'retired-example', kind: 'deletion', retirementRevision: revision },
+        ],
+      },
+    }),
+  );
+  let attempts = 0;
+  await page.route(`**/__slides/retired-example?retirement=${revision}`, (route) => {
+    attempts++;
+    return attempts === 1
+      ? route.abort()
+      : route.fulfill({ json: { ok: true, cleanupPending: true, retirementRevision: revision } });
+  });
+  await page.route(`**/__slides/retired-example/retired?revision=${revision}`, (route) =>
+    route.fulfill({ json: { ok: true } }),
+  );
+  await page.goto('/');
+  const deletion = page.getByRole('button', { name: 'Retry deletion', exact: true });
+  await expect(deletion).toBeVisible();
+  await page.route('**/__slides/retirements', (route) => route.abort());
+  const failedDiscovery = page.waitForEvent('requestfailed', (request) =>
+    request.url().endsWith('/__slides/retirements'),
+  );
+  await deletion.click();
+  await failedDiscovery;
+  await expect(deletion).toBeVisible();
+  await deletion.click();
+  await expect(deletion).toHaveCount(0);
+  const cleanup = page.getByRole('button', { name: 'Retry cleanup', exact: true });
+  await expect(cleanup).toBeVisible();
+  await cleanup.click();
+  await expect(cleanup).toHaveCount(0);
+  expect(attempts).toBe(2);
+});
+
 test('a fresh module clears the stale navigation warning without a page reload', async ({
   page,
 }) => {
@@ -531,6 +672,9 @@ test('a delayed save receipt replays only the newer edit for its own rebuilt tar
   await firstWrite;
   const body = editorCanvas(page).getByText('Rebuilt body slot', { exact: true });
   try {
+    await page
+      .locator('html')
+      .evaluate((root) => root.removeAttribute('data-open-slide-editor-client'));
     await opacity.fill('65');
     await opacity.press('Enter');
     await headline.evaluate((el) => {

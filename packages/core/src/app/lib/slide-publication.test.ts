@@ -3,7 +3,9 @@ import { offerSlidePublication } from './slide-publication';
 
 const toast = vi.hoisted(() => ({
   warning:
-    vi.fn<(message: string, options: { action?: { onClick: () => Promise<void> } }) => void>(),
+    vi.fn<
+      (message: string, options: { action?: { onClick: (event: Event) => Promise<void> } }) => void
+    >(),
   dismiss: vi.fn(),
   success: vi.fn(),
 }));
@@ -58,7 +60,7 @@ describe('slide publication notices', () => {
     });
     const action = toast.warning.mock.lastCall?.[1].action;
     expect(action).toBeDefined();
-    const completion = action?.onClick();
+    const completion = action?.onClick(new Event('click'));
     offerSlidePublication(id, 'Second failure', {
       published: false,
       publicationRevision: 'same',
@@ -66,6 +68,38 @@ describe('slide publication notices', () => {
     });
     confirm(Response.json({ published: true, publicationOrder: 3 }));
     await completion;
+    expect(toast.success).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a newer retry when an older one succeeds later', async () => {
+    let confirm!: (response: Response) => void;
+    const oldResponse = new Promise<Response>((resolve) => {
+      confirm = resolve;
+    });
+    const fetch = vi
+      .fn()
+      .mockReturnValueOnce(oldResponse)
+      .mockResolvedValueOnce(Response.json({ published: true, publicationOrder: 4 }));
+    vi.stubGlobal('fetch', fetch);
+    const id = 'overlapping-retries';
+    offerSlidePublication(id, 'First failure', {
+      published: false,
+      publicationRevision: 'old',
+      publicationOrder: 1,
+    });
+    const event = new Event('click', { cancelable: true });
+    const completion = toast.warning.mock.lastCall?.[1].action?.onClick(event);
+    expect(event.defaultPrevented).toBe(true);
+    offerSlidePublication(id, 'Latest failure', {
+      published: false,
+      publicationRevision: 'latest',
+      publicationOrder: 3,
+    });
+    confirm(Response.json({ published: true, publicationOrder: 2 }));
+    await completion;
+    expect(toast.success).not.toHaveBeenCalled();
+    await toast.warning.mock.lastCall?.[1].action?.onClick(new Event('click'));
+    expect(fetch.mock.lastCall?.[1].body).toBe(JSON.stringify({ revision: 'latest' }));
     expect(toast.success).toHaveBeenCalledOnce();
   });
 
@@ -84,7 +118,7 @@ describe('slide publication notices', () => {
     });
     const oldRetry = toast.warning.mock.lastCall?.[1].action;
     expect(oldRetry).toBeDefined();
-    const completion = oldRetry?.onClick();
+    const completion = oldRetry?.onClick(new Event('click'));
     offerSlidePublication(id, 'Saved next', {
       published: false,
       publicationRevision: 'next',
@@ -95,7 +129,7 @@ describe('slide publication notices', () => {
     await completion;
     expect(toast.warning).toHaveBeenCalledTimes(2);
     expect(toast.warning.mock.lastCall?.[0]).toBe('Saved next');
-    await newRetry?.onClick();
+    await newRetry?.onClick(new Event('click'));
     expect(fetch.mock.lastCall?.[1].body).toBe(JSON.stringify({ revision: 'next' }));
     expect(toast.success).toHaveBeenCalledOnce();
   });
