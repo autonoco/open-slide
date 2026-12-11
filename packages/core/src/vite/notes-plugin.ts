@@ -10,7 +10,7 @@ import { actionOrigin, broadcastEditorActions } from './editor-actions.ts';
 import { withFileLock } from './file-lock.ts';
 import { hasRecentWrite, recordWrite } from './recent-writes.ts';
 import { json, readBody, readSlideSource } from './routes/context.ts';
-import { slideSource } from './slide-source.ts';
+import { slideSource, withSlideLifecycleLock } from './slide-source.ts';
 
 type NotesBody = {
   slideId?: string;
@@ -231,7 +231,9 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
         if (url.pathname !== '/') return next();
         if (method === 'GET') {
           try {
-            const slideId = url.searchParams.get('slideId') ?? '';
+            const requestedId = url.searchParams.get('slideId') ?? '';
+            if (!published.entry(requestedId)) return json(res, 400, { error: 'invalid slideId' });
+            const slideId = (await source.publishedSlideId(requestedId)) ?? requestedId;
             const editor =
               opts.editorActionSourceDir && (await opts.authorizeEditorRequest?.(req)) === true;
             const file = (editor ? source : published).entry(slideId);
@@ -249,51 +251,60 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
 
         try {
           const body = (await readBody(req)) as NotesBody;
-          const slideId = body.slideId ?? '';
-          const file = source.entry(slideId);
-          if (!file) return json(res, 400, { error: 'invalid slideId' });
-          if (typeof body.index !== 'number') return json(res, 400, { error: 'missing index' });
-          if (typeof body.text !== 'string') return json(res, 400, { error: 'missing text' });
-          if (body.layout !== undefined && typeof body.layout !== 'string') {
+          const { slideId: requestedId = '', index, text, layout, editorClientId } = body;
+          if (!source.entry(requestedId)) return json(res, 400, { error: 'invalid slideId' });
+          if (typeof index !== 'number') return json(res, 400, { error: 'missing index' });
+          if (typeof text !== 'string') return json(res, 400, { error: 'missing text' });
+          if (layout !== undefined && typeof layout !== 'string') {
             return json(res, 400, { error: 'invalid layout' });
           }
 
-          const relay = opts.editorActionRelay;
-          const alreadyPublished = !opts.editorActionSourceDir;
-          const onWrite =
-            opts.editorActionSourceDir || opts.editorActionBroadcasts
-              ? async (before: string, after: string): Promise<EditorSaveDelivery> => {
-                  if (relay || alreadyPublished) {
-                    const receipt = await broadcastEditorActions(
-                      server,
-                      {
-                        slideId,
-                        editorClientId: actionOrigin(body.editorClientId),
-                        baseRevision: source.revision(slideId, before),
-                        revision: source.revision(slideId, after),
-                        actions: [],
-                      },
-                      { relay, alreadyPublished },
-                    );
-                    if (receipt?.editorClientId) return { editorActions: receipt };
+          const instance = source.revision(requestedId, '');
+          return await withSlideLifecycleLock(publishedRoot, async () => {
+            const slideId = await source.publishedSlideId(requestedId);
+            const file = slideId && source.entry(slideId);
+            if (!file || !slideId) return json(res, 404, { error: 'slide not found' });
+            if (source.revision(slideId, '') !== instance) {
+              return json(res, 409, { error: 'The slide was replaced. Reopen it to edit notes.' });
+            }
+
+            const relay = opts.editorActionRelay;
+            const alreadyPublished = !opts.editorActionSourceDir;
+            const onWrite =
+              opts.editorActionSourceDir || opts.editorActionBroadcasts
+                ? async (before: string, after: string): Promise<EditorSaveDelivery> => {
+                    if (relay || alreadyPublished) {
+                      const receipt = await broadcastEditorActions(
+                        server,
+                        {
+                          slideId,
+                          editorClientId: actionOrigin(editorClientId),
+                          baseRevision: source.revision(slideId, before),
+                          revision: source.revision(slideId, after),
+                          actions: [],
+                        },
+                        { relay, alreadyPublished },
+                      );
+                      if (receipt?.editorClientId) return { editorActions: receipt };
+                    }
+                    return source.publishForResponse(server, slideId, after);
                   }
-                  return source.publishForResponse(server, slideId, after);
-                }
-              : undefined;
-          const result = await saveNotes(
-            file,
-            body.index,
-            body.text,
-            body.layout,
-            onWrite && {
-              onWrite,
-              isRetired: alreadyPublished ? undefined : () => source.hasRetired(slideId),
-            },
-          );
-          if (!result.ok) {
-            return json(res, result.status, { error: result.error, layout: result.layout });
-          }
-          return json(res, 200, result);
+                : undefined;
+            const result = await saveNotes(
+              file,
+              index,
+              text,
+              layout,
+              onWrite && {
+                onWrite,
+                isRetired: alreadyPublished ? undefined : () => source.hasRetired(slideId),
+              },
+            );
+            if (!result.ok) {
+              return json(res, result.status, { error: result.error, layout: result.layout });
+            }
+            return json(res, 200, result);
+          });
         } catch (err) {
           json(res, 500, { error: String((err as Error).message ?? err) });
         }

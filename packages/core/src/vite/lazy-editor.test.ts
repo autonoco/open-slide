@@ -990,7 +990,7 @@ describe('lazy editor source and revisions', () => {
     const lock = fileLocks.withFileLock;
     let deleting = false;
     const locks = vi.spyOn(fileLocks, 'withFileLock').mockImplementation((file, task) => {
-      if (deleting && file === authoring) markChecking();
+      if (deleting && file === path.join(root, 'compiled')) markChecking();
       return lock(file, task);
     });
     try {
@@ -1579,9 +1579,17 @@ describe('lazy editor source and revisions', () => {
       );
       expect(assign.ok).toBe(true);
       expect((await readManifest(manifestPath)).assignments).toEqual({ [slideId]: folder.id });
+      const copied = await jsonRequest(`/__slides/${alias}/duplicate`, { newId: 'copy' });
+      expect(copied.status).toBe(200);
+      expect((await readManifest(manifestPath)).assignments.copy).toBe(folder.id);
       await writeManifest(manifestPath, {
         folders: [folder],
-        assignments: { [slideId]: folder.id, [alias]: folder.id, other: folder.id },
+        assignments: {
+          [slideId]: folder.id,
+          [alias]: folder.id,
+          copy: folder.id,
+          other: folder.id,
+        },
       });
 
       const remove = fs.rm;
@@ -1601,7 +1609,10 @@ describe('lazy editor source and revisions', () => {
           retirementRevision: retiredRevision(),
           retirementSlideId: slideId,
         });
-        expect((await readManifest(manifestPath)).assignments).toEqual({ other: folder.id });
+        expect((await readManifest(manifestPath)).assignments).toEqual({
+          copy: folder.id,
+          other: folder.id,
+        });
       } finally {
         failedCleanup.mockRestore();
       }
@@ -1613,6 +1624,78 @@ describe('lazy editor source and revisions', () => {
       expect(cleanup.ok).toBe(true);
     } finally {
       caseInsensitive.mockRestore();
+    }
+  });
+
+  it('clears legacy cased assignments when deleting a single-root slide', async () => {
+    await stopVite();
+    await startVite();
+    const slidesRoot = path.join(root, 'compiled');
+    const manifestPath = foldersManifestPath(slidesRoot);
+    const alias = slideId.toUpperCase();
+    await writeManifest(manifestPath, {
+      folders: [],
+      assignments: { [slideId]: 'folder-a', [alias]: 'folder-a', other: 'folder-a' },
+    });
+    const instance = editorSlideInstance;
+    const aliasLookup = vi
+      .spyOn(editorActions, 'editorSlideInstance')
+      .mockImplementation((dir, id) =>
+        instance(dir, dir === slidesRoot && id === alias ? slideId : id),
+      );
+    try {
+      const deleted = await jsonRequest(`/__slides/${alias}`, {}, 'DELETE');
+      expect(deleted.ok).toBe(true);
+      expect((await readManifest(manifestPath)).assignments).toEqual({ other: 'folder-a' });
+      await expect(readFile(compiled, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      aliasLookup.mockRestore();
+    }
+  });
+
+  it('refuses a queued note write after its slide is replaced under the same ID', async () => {
+    const slidesRoot = path.join(root, 'compiled');
+    const alias = slideId.toUpperCase();
+    const instance = editorSlideInstance;
+    const aliasLookup = vi
+      .spyOn(editorActions, 'editorSlideInstance')
+      .mockImplementation((dir, id) =>
+        instance(dir, dir === slidesRoot && id === alias ? slideId : id),
+      );
+    let markQueued!: () => void;
+    const queued = new Promise<void>((resolve) => {
+      markQueued = resolve;
+    });
+    const originalLock = fileLocks.withFileLock;
+    const locks = vi.spyOn(fileLocks, 'withFileLock').mockImplementation((file, task) => {
+      const result = originalLock(file, task);
+      if (file === slidesRoot) markQueued();
+      return result;
+    });
+    const replacement = initial.replace('Hello', 'Replacement');
+    try {
+      const switched = originalLock(slidesRoot, async () => {
+        await queued;
+        await fs.rename(path.dirname(compiled), path.join(slidesRoot, '.old-slide'));
+        await writeFixture('compiled');
+        await writeFile(compiled, replacement);
+        await writeFile(authoring, replacement);
+      });
+      const note = await jsonRequest(
+        '/__notes',
+        { slideId: alias, index: 0, text: 'Old note', layout: pageLayoutOfSource(initial) },
+        'PUT',
+      );
+      await switched;
+      expect(note.status).toBe(409);
+      await expect(note.json()).resolves.toEqual({
+        error: 'The slide was replaced. Reopen it to edit notes.',
+      });
+      expect(await readFile(authoring, 'utf8')).toBe(replacement);
+      expect(await readFile(compiled, 'utf8')).toBe(replacement);
+    } finally {
+      locks.mockRestore();
+      aliasLookup.mockRestore();
     }
   });
 

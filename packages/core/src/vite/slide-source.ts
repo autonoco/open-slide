@@ -33,6 +33,17 @@ async function existingDirectoryId(root: string, id: string) {
   );
 }
 
+function assignmentKeys(root: string, slideId: string, assignments: Record<string, string>) {
+  const instance = editorSlideInstance(root, slideId);
+  return Object.keys(assignments).filter(
+    (id) =>
+      id === slideId ||
+      (instance &&
+        id.toLowerCase() === slideId.toLowerCase() &&
+        editorSlideInstance(root, id) === instance),
+  );
+}
+
 export function slideSource(compiledRoot: string, authoringRoot?: string) {
   const entry = (slideId: string) => resolveSlideEntry(authoringRoot ?? compiledRoot, slideId);
   const retiredRoot = path.join(compiledRoot, '.open-slide-retired');
@@ -47,17 +58,6 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
       (await retiredSlideId(slideId)) ??
       (authoringRoot && (await existingDirectoryId(authoringRoot, slideId))) ??
       slideId
-    );
-  }
-
-  function retirementAssignmentKeys(slideId: string, assignments: Record<string, string>) {
-    const instance = authoringRoot && editorSlideInstance(retiredRoot, slideId);
-    return Object.keys(assignments).filter(
-      (id) =>
-        id === slideId ||
-        (instance &&
-          id.toLowerCase() === slideId.toLowerCase() &&
-          editorSlideInstance(retiredRoot, id) === instance),
     );
   }
 
@@ -295,7 +295,10 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     publishedSlideId,
     retiredSlideId,
     deletionSlideId,
-    retirementAssignmentKeys,
+    publishedAssignmentKeys: (slideId: string, assignments: Record<string, string>) =>
+      assignmentKeys(compiledRoot, slideId, assignments),
+    retirementAssignmentKeys: (slideId: string, assignments: Record<string, string>) =>
+      assignmentKeys(retiredRoot, slideId, assignments),
     readPublished,
     retirePublished,
     hasRetired,

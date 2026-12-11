@@ -273,8 +273,8 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         if (!requestCheck.ok) {
           return json(res, requestCheck.status, { error: requestCheck.error });
         }
-        const slideId = duplicateMatch[1];
-        if (!SLIDE_ID_RE.test(slideId)) return json(res, 400, { error: 'invalid slideId' });
+        const requestedId = duplicateMatch[1];
+        if (!SLIDE_ID_RE.test(requestedId)) return json(res, 400, { error: 'invalid slideId' });
 
         const body = (await readBody(req)) as DuplicateSlideBody;
         const { newId } = body;
@@ -283,6 +283,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
         }
 
         const duplicated = await lifecycle(async () => {
+          const slideId = (await source.publishedSlideId(requestedId)) ?? requestedId;
           const entry = source.entry(slideId);
           if (!entry) return { ok: false as const, status: 400, error: 'invalid slideId' };
           return withFileLock(entry, async () => {
@@ -298,7 +299,10 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             );
             if (result.ok) {
               const manifest = await readManifest(ctx.manifestPath);
-              const folderId = manifest.assignments[slideId];
+              const assignmentKey = Object.hasOwn(manifest.assignments, slideId)
+                ? slideId
+                : source.publishedAssignmentKeys(slideId, manifest.assignments)[0];
+              const folderId = assignmentKey && manifest.assignments[assignmentKey];
               if (folderId) {
                 manifest.assignments[result.slideId] = folderId;
                 await writeManifest(ctx.manifestPath, manifest);
@@ -489,6 +493,9 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
             deletionId === slideId ? {} : { retirementSlideId: deletionId };
           return withFileLock(entry, async () => {
             let retirementRevision: string | undefined;
+            const liveManifest = publication ? undefined : await readManifest(ctx.manifestPath);
+            const liveAssignmentKeys =
+              liveManifest && source.publishedAssignmentKeys(deletionId, liveManifest.assignments);
             if (publication && ctx.editorActionSourceRoot) {
               const retryRevision = url.searchParams.get('retirement');
               if (retryRevision !== null) {
@@ -512,8 +519,11 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
               return json(res, 404, { error: 'slide not found' });
             }
             try {
-              const manifest = await readManifest(ctx.manifestPath);
-              for (const id of source.retirementAssignmentKeys(deletionId, manifest.assignments)) {
+              const manifest = liveManifest ?? (await readManifest(ctx.manifestPath));
+              const assignmentKeys =
+                liveAssignmentKeys ??
+                source.retirementAssignmentKeys(deletionId, manifest.assignments);
+              for (const id of assignmentKeys) {
                 delete manifest.assignments[id];
               }
               await writeManifest(ctx.manifestPath, manifest);
