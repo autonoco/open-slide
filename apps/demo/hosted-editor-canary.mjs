@@ -26,6 +26,7 @@ const config = await createViteConfig({
   userCwd: workspace,
   config: { slidesDir: servedSlides },
   mode: 'serve',
+  bundledDev: true,
   editorActionBroadcasts: true,
   editorActionSourceDir: authoringSource,
   authorizeEditorRequest: () => typeof actor.getStore() === 'string',
