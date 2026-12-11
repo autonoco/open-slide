@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs, { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer, type Server } from 'node:http';
@@ -9,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EditorActionRelay } from '../app/lib/editor-action-protocol.ts';
 import { pageLayoutOfSource } from '../editing/slide-ops.ts';
 import { createViteConfig } from './config.ts';
-import { editorSourceRevision } from './editor-actions.ts';
+import { editorSlideInstance, editorSourceRevision } from './editor-actions.ts';
 import * as fileLocks from './file-lock.ts';
 import { makeContext } from './routes/context.ts';
 
@@ -45,6 +46,10 @@ async function writeFixture(directory: string, id = slideId): Promise<string> {
   const file = path.join(folder, 'index.tsx');
   await writeFile(file, initial, 'utf8');
   return file;
+}
+
+function revisionOf(source: string, id = slideId) {
+  return editorSourceRevision(source, editorSlideInstance(path.join(root, 'compiled'), id));
 }
 
 function jsonRequest(
@@ -176,7 +181,7 @@ describe('lazy editor source and revisions', () => {
   });
 
   it('rejects missing and stale revisions after an edit moves the source coordinates', async () => {
-    const originalRevision = editorSourceRevision(initial);
+    const originalRevision = revisionOf(initial);
     const edit = await jsonRequest('/__edit/batch', {
       baseRevision: originalRevision,
       edits: [
@@ -218,10 +223,10 @@ describe('lazy editor source and revisions', () => {
     const safe = await jsonRequest('/__edit', {
       ...stale,
       line: 4,
-      baseRevision: editorSourceRevision(latest),
+      baseRevision: revisionOf(latest),
     });
     expect(safe.status).toBe(200);
-    await expect(safe.json()).resolves.toEqual({ ok: true, changed: true });
+    await expect(safe.json()).resolves.toEqual({ ok: true, changed: true, published: true });
     const result = await readFile(authoring, 'utf8');
     expect(result).toContain("color: 'blue' }}>Intended target");
     expect(result).toContain('<p>Neighbor C</p>');
@@ -242,13 +247,13 @@ describe('lazy editor source and revisions', () => {
       line: 3,
       column: 4,
       text: 'A saved comment',
-      baseRevision: editorSourceRevision(withPage),
+      baseRevision: revisionOf(withPage),
     });
     expect(comment.status).toBe(200);
     const { id } = await comment.json();
     await expect(
       (await jsonRequest(`/__comments/${id}`, { text: 'Updated comment' }, 'PUT')).json(),
-    ).resolves.toEqual({ ok: true });
+    ).resolves.toEqual({ ok: true, published: true });
     const saved = await readFile(authoring, 'utf8');
     expect(saved).not.toBe(withPage);
     const opened = await fetch(new URL('/s/example', origin), {
@@ -267,7 +272,7 @@ describe('lazy editor source and revisions', () => {
       line: 7,
       column: 4,
       text: 'Pin this target',
-      baseRevision: editorSourceRevision(initial),
+      baseRevision: revisionOf(initial),
     });
     expect(add.ok).toBe(true);
     const { id } = await add.json();
@@ -280,7 +285,7 @@ describe('lazy editor source and revisions', () => {
       comments: [
         {
           id,
-          targetRevision: editorSourceRevision(published),
+          targetRevision: revisionOf(published),
           target: { line: expect.any(Number), column: 4 },
         },
       ],
@@ -453,6 +458,57 @@ describe('lazy editor source and revisions', () => {
       slideId: 'untitled',
     });
   });
+
+  it.each(['interrupted', 'committed', 'modified'] as const)(
+    'recovers a %s slide installation after the owner exits',
+    async (state) => {
+      const id = 'interrupted-copy';
+      const staging = path.join(root, 'compiled', '.open-slide-stage-interrupted');
+      const staged = path.join(staging, id);
+      const seed = path.join(root, 'authoring', '.open-slide-stage-interrupted.tmp');
+      const savedDir = path.join(root, 'authoring', id);
+      const liveDir = path.join(root, 'compiled', id);
+      const pid = spawnSync(process.execPath, ['-e', '']).pid;
+      expect(pid).toBeGreaterThan(0);
+      await mkdir(staged, { recursive: true });
+      await mkdir(savedDir);
+      await writeFile(
+        path.join(staging, '.install.json'),
+        JSON.stringify({
+          pid,
+          slideId: id,
+          seedRevision: editorSourceRevision(initial),
+        }),
+      );
+      await writeFile(path.join(staged, 'index.tsx'), initial);
+      await writeFile(seed, initial);
+      const saved = path.join(savedDir, 'index.tsx');
+      await fs.link(seed, saved);
+      if (state === 'committed') await fs.rename(staged, liveDir);
+      if (state === 'modified') await writeFile(saved, 'Independently modified saved content');
+
+      await stopVite();
+      await startVite('authoring');
+      if (state === 'modified') {
+        expect(await readFile(saved, 'utf8')).toBe('Independently modified saved content');
+        return;
+      }
+      await expect(fs.stat(staging)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fs.stat(seed)).rejects.toMatchObject({ code: 'ENOENT' });
+      if (state === 'committed') {
+        expect(await readFile(saved, 'utf8')).toBe(initial);
+        expect(await readFile(path.join(liveDir, 'index.tsx'), 'utf8')).toBe(initial);
+        return;
+      }
+
+      await expect(fs.stat(savedDir)).rejects.toMatchObject({ code: 'ENOENT' });
+      const duplicate = await jsonRequest('/__slides/example/duplicate', { newId: id });
+      expect(duplicate.ok).toBe(true);
+      expect(await readFile(saved, 'utf8')).toBe(
+        await readFile(path.join(liveDir, 'index.tsx'), 'utf8'),
+      );
+    },
+  );
 
   it('keeps a new slide available when only temporary source cleanup fails', async () => {
     const remove = fs.rm;
@@ -704,7 +760,7 @@ describe('lazy editor source and revisions', () => {
     const response = await jsonRequest('/__edit', {
       line: 3,
       column: 4,
-      baseRevision: editorSourceRevision(initial),
+      baseRevision: revisionOf(initial),
       ops: [{ kind: 'set-attr-asset', attr: 'src', assetPath: './assets/icons/logo.png' }],
     });
     expect(response.ok).toBe(true);
@@ -763,6 +819,65 @@ describe('lazy editor source and revisions', () => {
     expect(await readFile(compiled, 'utf8')).toContain('Saved but unpublished');
   });
 
+  it('waits for a note write before checking saved asset imports', async () => {
+    const dir = path.join(root, 'assets');
+    const assetName = 'notes-race.png';
+    const assetPath = path.join(dir, assetName);
+    const importing = `import photo from '@assets/${assetName}';\n${initial}`;
+    await mkdir(dir);
+    await writeFile(assetPath, 'image');
+    await writeFile(authoring, importing);
+    let markTransient!: () => void;
+    let releaseWrite!: () => void;
+    let markChecking!: () => void;
+    const transient = new Promise<void>((resolve) => {
+      markTransient = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    const checking = new Promise<void>((resolve) => {
+      markChecking = resolve;
+    });
+    const originalWrite = fs.writeFile;
+    const noteWrite = vi.spyOn(fs, 'writeFile').mockImplementation(async (file, data, options) => {
+      if (file === authoring) {
+        await originalWrite(file, '', options);
+        markTransient();
+        await released;
+      }
+      await originalWrite(file, data, options);
+    });
+    const lock = fileLocks.withFileLock;
+    let deleting = false;
+    const locks = vi.spyOn(fileLocks, 'withFileLock').mockImplementation((file, task) => {
+      if (deleting && file === authoring) markChecking();
+      return lock(file, task);
+    });
+    try {
+      const note = jsonRequest('/__notes', { index: 0, text: 'Pending note' }, 'PUT');
+      await transient;
+      deleting = true;
+      const deletion = fetch(new URL(`/__assets/@global/${assetName}`, origin), {
+        method: 'DELETE',
+      });
+      const outcome = await Promise.race([
+        deletion.then(() => 'completed'),
+        checking.then(() => 'checked with the lock'),
+      ]);
+      expect(outcome).toBe('checked with the lock');
+      releaseWrite();
+      expect((await note).ok).toBe(true);
+      expect((await deletion).status).toBe(409);
+      expect(await readFile(assetPath, 'utf8')).toBe('image');
+      expect(await readFile(authoring, 'utf8')).toContain(assetName);
+    } finally {
+      releaseWrite();
+      noteWrite.mockRestore();
+      locks.mockRestore();
+    }
+  });
+
   it('serializes asset unlink with editor saves and rejects a newly missing import', async () => {
     const assetPath = '@assets/race.png';
     const assetDir = path.join(root, 'assets');
@@ -791,7 +906,7 @@ describe('lazy editor source and revisions', () => {
       jsonRequest('/__edit', {
         line: 3,
         column: 4,
-        baseRevision: editorSourceRevision(initial),
+        baseRevision: revisionOf(initial),
         ops: [{ kind: 'set-attr-asset', attr: 'src', assetPath }],
       });
     const editQueued = vi.fn();
@@ -933,8 +1048,7 @@ describe('lazy editor source and revisions', () => {
     }
     const saved = await readFile(authoring, 'utf8');
     expect(
-      (await jsonRequest('/__slides/example/publish', { revision: editorSourceRevision(saved) }))
-        .ok,
+      (await jsonRequest('/__slides/example/publish', { revision: revisionOf(saved) })).ok,
     ).toBe(true);
     const published = await readFile(compiled, 'utf8');
     expect(published).toContain('Saved title');
@@ -942,16 +1056,45 @@ describe('lazy editor source and revisions', () => {
     expect(published).toBe(await readFile(authoring, 'utf8'));
   });
 
+  it('uses different editor revisions when a slide ID is reused with identical bytes', async () => {
+    const first = revisionOf(initial);
+    const editorModule = async () => {
+      const response = await fetch(new URL(`/@fs${compiled}?import`, origin));
+      expect(response.status).toBe(200);
+      return response.text();
+    };
+    expect(await editorModule()).toContain(first);
+    expect((await jsonRequest('/__slides/example', {}, 'DELETE')).ok).toBe(true);
+    [compiled, authoring] = await Promise.all([
+      writeFixture('compiled'),
+      writeFixture('authoring'),
+    ]);
+    await stopVite();
+    await startVite('authoring');
+    const second = revisionOf(initial);
+    expect(second).not.toBe(first);
+    expect(await editorModule()).toContain(second);
+    const stale = await jsonRequest('/__edit', {
+      line: 3,
+      column: 4,
+      baseRevision: first,
+      ops: [{ kind: 'set-text', value: 'From the previous deck' }],
+    });
+    expect(stale.status).toBe(409);
+    expect(await readFile(authoring, 'utf8')).toBe(initial);
+  });
+
   it('rejects a publication retry from a deck whose ID has been reused', async () => {
     await Promise.all([writeFixture('compiled', 'other'), writeFixture('authoring', 'other')]);
     const old = initial.replace('Hello', 'Old title');
     await writeFile(authoring, old);
+    const oldRevision = revisionOf(old);
     expect((await jsonRequest('/__slides/example', {}, 'DELETE')).ok).toBe(true);
     expect((await jsonRequest('/__slides/other/duplicate', { newId: 'example' })).ok).toBe(true);
     const replacement = await readFile(compiled, 'utf8');
     await writeFile(authoring, replacement.replace('Hello', 'Unpublished replacement'));
     const retry = await jsonRequest('/__slides/example/publish', {
-      revision: editorSourceRevision(old),
+      revision: oldRevision,
     });
     expect(retry.status).toBe(409);
     expect(await readFile(compiled, 'utf8')).toBe(replacement);
@@ -969,7 +1112,7 @@ describe('lazy editor source and revisions', () => {
         const body = await res.json();
         expect(body).toMatchObject({
           published: false,
-          publicationRevision: editorSourceRevision(await readFile(authoring, 'utf8')),
+          publicationRevision: revisionOf(await readFile(authoring, 'utf8')),
         });
         expect(await readFile(compiled, 'utf8')).toBe(initial);
         return body;
@@ -979,7 +1122,7 @@ describe('lazy editor source and revisions', () => {
           line: 3,
           column: 4,
           text: 'Original comment',
-          baseRevision: editorSourceRevision(initial),
+          baseRevision: revisionOf(initial),
         }),
       );
       await assertPending(
@@ -995,8 +1138,7 @@ describe('lazy editor source and revisions', () => {
     }
     const saved = await readFile(authoring, 'utf8');
     expect(
-      (await jsonRequest('/__slides/example/publish', { revision: editorSourceRevision(saved) }))
-        .ok,
+      (await jsonRequest('/__slides/example/publish', { revision: revisionOf(saved) })).ok,
     ).toBe(true);
     expect(await readFile(compiled, 'utf8')).toBe(saved);
   });
@@ -1085,7 +1227,7 @@ describe('lazy editor source and revisions', () => {
   it('reports a committed editor save and refreshes the build input when delivery fails', async () => {
     relay.mockRejectedValueOnce(new Error('relay unavailable'));
     const response = await jsonRequest('/__edit', {
-      baseRevision: editorSourceRevision(initial),
+      baseRevision: revisionOf(initial),
       line: 3,
       column: 4,
       editorTarget: 'headline',
@@ -1093,7 +1235,7 @@ describe('lazy editor source and revisions', () => {
       ops: [{ kind: 'set-text', value: 'Still saved' }],
     });
     expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toEqual({ ok: true, changed: true });
+    await expect(response.json()).resolves.toEqual({ ok: true, changed: true, published: true });
     const saved = await readFile(authoring, 'utf8');
     expect(saved).toContain('Still saved');
     expect(await readFile(compiled, 'utf8')).toBe(saved);
@@ -1115,7 +1257,7 @@ describe('lazy editor source and revisions', () => {
         ops: [{ kind: 'set-text', value: 'Saved pending publication' }],
       };
       const envelope = {
-        baseRevision: editorSourceRevision(initial),
+        baseRevision: revisionOf(initial),
         editorClientId: 'a'.repeat(32),
       };
       try {
@@ -1129,7 +1271,7 @@ describe('lazy editor source and revisions', () => {
           ok: true,
           changed: true,
           published: false,
-          publicationRevision: editorSourceRevision(await readFile(authoring, 'utf8')),
+          publicationRevision: revisionOf(await readFile(authoring, 'utf8')),
         });
         expect(await readFile(authoring, 'utf8')).toContain('Saved pending publication');
         expect(await readFile(compiled, 'utf8')).toBe(initial);
@@ -1138,8 +1280,7 @@ describe('lazy editor source and revisions', () => {
       }
       const saved = await readFile(authoring, 'utf8');
       expect(
-        (await jsonRequest('/__slides/example/publish', { revision: editorSourceRevision(saved) }))
-          .ok,
+        (await jsonRequest('/__slides/example/publish', { revision: revisionOf(saved) })).ok,
       ).toBe(true);
       expect(await readFile(compiled, 'utf8')).toBe(await readFile(authoring, 'utf8'));
     },
@@ -1157,10 +1298,11 @@ describe('lazy editor source and revisions', () => {
     const notes = jsonRequest('/__notes', { index: 0, text: 'Saved through timeout' }, 'PUT');
     const signal = await started;
     const next = jsonRequest('/__notes', { index: 1, text: 'Saved behind the first' }, 'PUT');
-    for (const response of await Promise.all([notes, next])) {
-      expect(response.status).toBe(200);
-      await expect(response.json()).resolves.toEqual({ ok: true, changed: true });
-    }
+    const [first, second] = await Promise.all([notes, next]);
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    await expect(first.json()).resolves.toEqual({ ok: true, changed: true, published: true });
+    await expect(second.json()).resolves.toEqual({ ok: true, changed: true });
     expect(signal.aborted).toBe(true);
     const saved = await readFile(authoring, 'utf8');
     expect(saved).toContain('Saved through timeout');
@@ -1170,7 +1312,7 @@ describe('lazy editor source and revisions', () => {
 
   it('publishes a mixed batch without sending a replay revision for an incomplete view', async () => {
     const response = await jsonRequest('/__edit/batch', {
-      baseRevision: editorSourceRevision(initial),
+      baseRevision: revisionOf(initial),
       edits: [
         {
           line: 3,

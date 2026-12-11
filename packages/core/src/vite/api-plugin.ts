@@ -11,6 +11,7 @@ import { registerSlideRoutes } from './routes/slides.ts';
 import { registerSvglRoutes } from './routes/svgl.ts';
 import { registerUpdateRoutes } from './routes/update.ts';
 import { registerWatchers } from './routes/watchers.ts';
+import { slideSource } from './slide-source.ts';
 
 // All open-slide dev-server endpoints in one plugin. To see the routes
 // owned by a group, open the matching file under `routes/` — each file
@@ -27,6 +28,9 @@ export function apiPlugin(opts: ApiPluginOptions): Plugin {
       // The outgoing agent writes its sessions out before the new one reads them.
       await running?.();
       const ctx = makeContext(opts);
+      await slideSource(ctx.slidesRoot, ctx.editorActionSourceRoot).recoverInstallations(
+        server.config.logger,
+      );
       registerWatchers(server, ctx);
       registerEditRoutes(server, ctx);
       registerCommentRoutes(server, ctx);

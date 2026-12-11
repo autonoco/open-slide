@@ -15,7 +15,6 @@ import {
   updateMarkerNote,
 } from '../../editing/comments.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
-import { editorSourceRevision } from '../editor-actions.ts';
 import { withFileLock } from '../file-lock.ts';
 import { slideSource } from '../slide-source.ts';
 import {
@@ -62,7 +61,7 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
 
         const compiledEntry = resolveSlideEntryPath(ctx, slideId);
         const compiled = compiledEntry ? await readSlideSource(compiledEntry) : null;
-        const targetRevision = compiled === null ? undefined : editorSourceRevision(compiled);
+        const targetRevision = compiled === null ? undefined : slides.revision(slideId, compiled);
         const compiledMarkers =
           compiled === null ? [] : resolveTargets(compiled, parseMarkers(compiled));
         const targets = new Map(compiledMarkers.map((marker) => [marker.id, marker.target]));
@@ -93,7 +92,10 @@ export function registerCommentRoutes(server: ViteDevServer, ctx: ApiContext): v
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
 
-          if (ctx.editorActionSourceRoot && body.baseRevision !== editorSourceRevision(source)) {
+          if (
+            ctx.editorActionSourceRoot &&
+            body.baseRevision !== slides.revision(slideId, source)
+          ) {
             await slides.publishSaved(server, slideId, source);
             return json(res, 409, { error: 'The slide changed. Try again after it updates.' });
           }

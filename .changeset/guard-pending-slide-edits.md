@@ -2,4 +2,4 @@
 "@open-slide/core": patch
 ---
 
-Keep pending edits tied to their original elements and let editors retry publishing the saved revision without resubmitting edits.
+Keep buffered edits and publication retries tied to their original slide and recover interrupted slide creation.

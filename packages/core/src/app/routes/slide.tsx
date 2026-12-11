@@ -367,9 +367,8 @@ export function Slide() {
               throw new Error(message);
             }
             if (routedRef.current === slideId) {
-              if (body.published === false) {
-                offerSlidePublication(slideId, 'Page changes saved. Publication is pending.', body);
-              } else if (body.layout) {
+              offerSlidePublication(slideId, 'Page changes saved. Publication is pending.', body);
+              if (body.published !== false && body.layout) {
                 setDeck((current) =>
                   current.pages === moved ? { ...current, layout: body.layout } : current,
                 );

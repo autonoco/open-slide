@@ -22,7 +22,6 @@ import {
 } from '../../editing/slide-ops.ts';
 import { readManifest, writeManifest } from '../../files/folders.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
-import { editorSourceRevision } from '../editor-actions.ts';
 import { withFileLock } from '../file-lock.ts';
 import { invalidateSlidesModule } from '../open-slide-plugin.ts';
 import { recordWrite } from '../recent-writes.ts';
@@ -309,7 +308,7 @@ export function registerSlideRoutes(server: ViteDevServer, ctx: ApiContext): voi
           withFileLock(entry, async () => {
             const saved = await readSlideSource(entry);
             if (saved === null) return json(res, 404, { error: 'slide not found' });
-            if (revision !== editorSourceRevision(saved)) {
+            if (revision !== source.revision(slideId, saved)) {
               return json(res, 409, { error: 'The saved slide revision has changed.' });
             }
             if (!(await source.publishSaved(server, slideId, saved))) {

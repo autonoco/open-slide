@@ -3,14 +3,24 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { type Logger, normalizePath, type ViteDevServer } from 'vite';
 import type { SlidePublicationResult } from '../app/lib/editor-action-protocol.ts';
-import { resolveSlideEntry, type SlideDirectoryPublication } from '../editing/slide-ops.ts';
-import { editorSourceRevision } from './editor-actions.ts';
+import {
+  resolveSlideEntry,
+  SLIDE_ID_RE,
+  type SlideDirectoryPublication,
+} from '../editing/slide-ops.ts';
+import { editorSlideInstance, editorSourceRevision } from './editor-actions.ts';
 import { withFileLock } from './file-lock.ts';
 import { readSlideSource } from './routes/context.ts';
+
+const STAGING_PREFIX = '.open-slide-stage-';
+const INSTALL_JOURNAL = '.install.json';
+type InstallJournal = { slideId: string; pid: number; seedRevision: string };
 
 export function slideSource(compiledRoot: string, authoringRoot?: string) {
   const entry = (slideId: string) => resolveSlideEntry(authoringRoot ?? compiledRoot, slideId);
   const retiredRoot = path.join(compiledRoot, '.open-slide-retired');
+  const revision = (slideId: string, content: string) =>
+    editorSourceRevision(content, editorSlideInstance(compiledRoot, slideId));
 
   async function readPublished(slideId: string) {
     const file = resolveSlideEntry(compiledRoot, slideId);
@@ -80,8 +90,61 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     slideId: string,
     source: string,
   ): Promise<SlidePublicationResult> {
-    if (await publishSaved(server, slideId, source)) return {};
-    return { published: false, publicationRevision: editorSourceRevision(source) };
+    if (!authoringRoot) return {};
+    if (await publishSaved(server, slideId, source)) return { published: true };
+    return { published: false, publicationRevision: revision(slideId, source) };
+  }
+
+  async function recoverInstallations(logger: Logger) {
+    if (!authoringRoot) return;
+    const savedRoot = authoringRoot;
+    await withSlideLifecycleLock(compiledRoot, async () => {
+      const stages = await fs.readdir(compiledRoot, { withFileTypes: true }).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw error;
+      });
+      for (const stage of stages) {
+        if (!stage.isDirectory() || !stage.name.startsWith(STAGING_PREFIX)) continue;
+        const staging = path.join(compiledRoot, stage.name);
+        try {
+          const journal = await readInstallJournal(staging);
+          if (!journal || processExists(journal.pid)) continue;
+          const source = entry(journal.slideId);
+          if (!source) continue;
+          const seedFile = path.join(savedRoot, `${stage.name}.tmp`);
+          const liveDir = path.join(compiledRoot, journal.slideId);
+          await withFileLock(source, async () => {
+            if (!(await statIfPresent(liveDir)) && !(await hasRetired(journal.slideId))) {
+              const seed = await statIfPresent(seedFile);
+              const saved = await statIfPresent(source);
+              if (
+                saved &&
+                (!seed?.isFile() ||
+                  saved.dev !== seed.dev ||
+                  saved.ino !== seed.ino ||
+                  editorSourceRevision(await fs.readFile(source, 'utf8')) !== journal.seedRevision)
+              ) {
+                logger.warn(
+                  `[open-slide] Preserved an unmatched source for ${journal.slideId} during recovery.`,
+                );
+                return;
+              }
+              if (saved) await fs.unlink(source);
+              await fs.rmdir(path.dirname(source)).catch((error) => {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (code !== 'ENOENT' && code !== 'ENOTEMPTY') throw error;
+              });
+            }
+            await cleanup(logger, seedFile, false);
+            await cleanup(logger, staging, true);
+          });
+        } catch (error) {
+          logger.warn(
+            `[open-slide] Could not recover slide installation ${stage.name}: ${String(error)}`,
+          );
+        }
+      }
+    });
   }
 
   function publication(logger: Logger): SlideDirectoryPublication | undefined {
@@ -92,25 +155,43 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
         const authoring = entry(slideId);
         if (!authoring) throw new Error('invalid slideId');
         const authoringDir = path.dirname(authoring);
-        const staging = await fs.mkdtemp(path.join(compiledRoot, '.open-slide-stage-'));
+        const staging = await fs.mkdtemp(path.join(compiledRoot, STAGING_PREFIX));
         const stagedSlide = path.join(staging, slideId);
+        const seedFile = path.join(authoringRoot, `${path.basename(staging)}.tmp`);
+        let seedCreated = false;
+        let rolledBack = true;
         try {
           await populate(stagedSlide);
           const content = await fs.readFile(path.join(stagedSlide, 'index.tsx'), 'utf8');
           await withFileLock(authoring, async () => {
             await fs.mkdir(authoringRoot, { recursive: true });
+            await fs.writeFile(
+              path.join(staging, INSTALL_JOURNAL),
+              JSON.stringify({
+                slideId,
+                pid: process.pid,
+                seedRevision: editorSourceRevision(content),
+              } satisfies InstallJournal),
+            );
+            const seed = await fs.open(seedFile, 'wx');
+            seedCreated = true;
+            try {
+              await seed.writeFile(content, 'utf8');
+            } finally {
+              await seed.close();
+            }
             await fs.mkdir(authoringDir);
             let seeded = false;
             try {
-              await seed(logger, authoring, content);
+              await fs.link(seedFile, authoring);
               seeded = true;
-              // Until the rename, Vite cannot discover the staged slide.
               await fs.rename(stagedSlide, path.join(compiledRoot, slideId));
             } catch (error) {
-              if (seeded) await cleanup(logger, authoring, false);
               try {
+                if (seeded) await fs.unlink(authoring);
                 await fs.rmdir(authoringDir);
               } catch (cleanupError) {
+                rolledBack = false;
                 logger.warn(
                   `[open-slide] Could not remove unpublished slide directory ${authoringDir}: ${String(cleanupError)}`,
                 );
@@ -119,7 +200,10 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
             }
           });
         } finally {
-          await cleanup(logger, staging, true);
+          if (rolledBack) {
+            if (seedCreated) await cleanup(logger, seedFile, false);
+            await cleanup(logger, staging, true);
+          }
         }
       },
     };
@@ -127,6 +211,7 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
 
   return {
     entry,
+    revision,
     readPublished,
     retirePublished,
     hasRetired,
@@ -134,17 +219,38 @@ export function slideSource(compiledRoot: string, authoringRoot?: string) {
     publish,
     publishSaved,
     publishForResponse,
+    recoverInstallations,
     publication,
   };
 }
 
-async function seed(logger: Logger, authoring: string, content: string) {
-  const temp = `${authoring}.${randomUUID()}.tmp`;
+async function readInstallJournal(staging: string): Promise<InstallJournal | null> {
+  const record = await readSlideSource(path.join(staging, INSTALL_JOURNAL));
+  if (!record) return null;
+  const journal = JSON.parse(record) as Partial<InstallJournal> | null;
+  if (typeof journal?.slideId !== 'string' || !SLIDE_ID_RE.test(journal.slideId)) return null;
+  if (typeof journal.pid !== 'number' || !Number.isSafeInteger(journal.pid) || journal.pid < 1)
+    return null;
+  if (typeof journal.seedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(journal.seedRevision))
+    return null;
+  return { slideId: journal.slideId, pid: journal.pid, seedRevision: journal.seedRevision };
+}
+
+function processExists(pid: number): boolean {
   try {
-    await fs.writeFile(temp, content, 'utf8');
-    await fs.link(temp, authoring);
-  } finally {
-    await cleanup(logger, temp, false);
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+async function statIfPresent(file: string) {
+  try {
+    return await fs.lstat(file, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
   }
 }
 

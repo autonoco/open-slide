@@ -19,6 +19,7 @@ import {
 } from '../../files/assets.ts';
 import { validateMutationRequest } from '../../http/request-guard.ts';
 import { matchManagedAssetImport } from '../asset-imports.ts';
+import { withFileLock } from '../file-lock.ts';
 import { slideSource, withSlideLifecycleLock } from '../slide-source.ts';
 import { type ApiContext, json, readBody, readSlideSource } from './context.ts';
 
@@ -48,8 +49,9 @@ export function registerAssetRoutes(server: ViteDevServer, ctx: ApiContext): voi
     }
     for (const slideId of slideIds) {
       const entry = resolveSlideEntry(root, slideId);
-      if (!entry) continue;
-      const source = await readSlideSource(entry);
+      const lock = slides.entry(slideId);
+      if (!entry || !lock) continue;
+      const source = await withFileLock(lock, () => readSlideSource(entry));
       if (source !== null) yield { slideId, source };
     }
   }

@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
+import path from 'node:path';
 import * as t from '@babel/types';
 import type { ViteDevServer } from 'vite';
 import {
@@ -55,8 +57,18 @@ export function actionOrigin(value: unknown): string | undefined {
   return typeof value === 'string' && /^[a-f0-9]{32}$/.test(value) ? value : undefined;
 }
 
-export function editorSourceRevision(source: string): string {
-  return createHash('sha256').update(source).digest('hex');
+export function editorSlideInstance(slidesRoot: string, slideId: string): string | undefined {
+  const directory = statSync(path.join(slidesRoot, slideId), {
+    bigint: true,
+    throwIfNoEntry: false,
+  });
+  if (directory?.isDirectory()) return `${directory.dev}:${directory.ino}:${directory.birthtimeNs}`;
+}
+
+export function editorSourceRevision(source: string, instance?: string): string {
+  const hash = createHash('sha256');
+  if (instance) hash.update(instance).update('\0');
+  return hash.update(source).digest('hex');
 }
 
 export function editorActionTarget(element: t.JSXElement): string | null {
@@ -154,6 +166,7 @@ export function describeEditorActions(
   updated: string,
   edits: BatchEdit[],
   results: BatchEditResult[],
+  instance?: string,
 ): EditorActions | null {
   if (!source.includes(EDITOR_ACTION_TARGET_ATTR) || source === updated) return null;
   const original = indexTargets(source);
@@ -191,8 +204,8 @@ export function describeEditorActions(
   if (!actions.size) return null;
   return {
     slideId,
-    baseRevision: editorSourceRevision(source),
-    revision: editorSourceRevision(updated),
+    baseRevision: editorSourceRevision(source, instance),
+    revision: editorSourceRevision(updated, instance),
     actions: [...actions.values()],
   };
 }

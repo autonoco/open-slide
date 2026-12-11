@@ -12,7 +12,7 @@ import {
   broadcastEditorActions,
   coversEditorEdits,
   describeEditorActions,
-  editorSourceRevision,
+  editorSlideInstance,
   resolveEditorTargets,
 } from '../editor-actions.ts';
 import { withFileLock } from '../file-lock.ts';
@@ -70,6 +70,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
   const {
     entry: sourceFile,
     readPublished,
+    revision: sourceRevision,
     publishSaved,
     publishForResponse,
   } = slideSource(ctx.slidesRoot, sourceRoot);
@@ -107,7 +108,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           const source = await readSlideSource(file);
           if (source === null || (await publishSaved(server, slideId, source))) return null;
           const served = await readPublished(slideId);
-          return served === null ? null : editorSourceRevision(served);
+          return served === null ? null : sourceRevision(slideId, served);
         });
         if (stale) res.appendHeader('Server-Timing', `open-slide-stale;desc="${stale}"`);
         next();
@@ -126,7 +127,14 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     editorClientId?: string,
   ): Promise<EditorSaveDelivery> {
     const message = ctx.editorActionBroadcasts
-      ? describeEditorActions(slideId, source, updated, edits, results)
+      ? describeEditorActions(
+          slideId,
+          source,
+          updated,
+          edits,
+          results,
+          editorSlideInstance(ctx.slidesRoot, slideId),
+        )
       : null;
     await fs.writeFile(file, updated, 'utf8');
     if (message && coversEditorEdits(message, edits)) {
@@ -137,10 +145,10 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
     return publishForResponse(server, slideId, updated);
   }
 
-  function staleSource(source: string, revision?: string): boolean {
+  function staleSource(slideId: string, source: string, revision?: string): boolean {
     if (!ctx.editorActionBroadcasts) return false;
     if (revision === undefined) return Boolean(sourceRoot);
-    return revision !== editorSourceRevision(source);
+    return revision !== sourceRevision(slideId, source);
   }
 
   async function staleEditError(slideId: string, source: string, recover: boolean) {
@@ -171,7 +179,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
 
-          if (staleSource(source, body.baseRevision)) {
+          if (staleSource(slideId, source, body.baseRevision)) {
             return json(res, 409, {
               error: await staleEditError(slideId, source, typeof body.baseRevision === 'string'),
             });
@@ -278,7 +286,7 @@ export function registerEditRoutes(server: ViteDevServer, ctx: ApiContext): void
         return await withEditorLock(file, async () => {
           const source = await readSlideSource(file);
           if (source === null) return json(res, 404, { error: 'slide not found' });
-          if (staleSource(source, body.baseRevision)) {
+          if (staleSource(slideId, source, body.baseRevision)) {
             return json(res, 409, {
               error: await staleEditError(
                 slideId,

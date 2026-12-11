@@ -7,7 +7,7 @@ import {
 } from '../app/lib/editor-action-protocol.ts';
 import { tryParse, walkJsx } from '../editing/babel-walk.ts';
 import { pageLayoutOfSource, SLIDE_ID_RE } from '../editing/slide-ops.ts';
-import { editorActionTarget, editorSourceRevision } from './editor-actions.ts';
+import { editorActionTarget, editorSlideInstance, editorSourceRevision } from './editor-actions.ts';
 
 // Inject `data-slide-loc="<line>:<col>"` onto every host JSX element in
 // slide source files so the inspector can map a click straight to a
@@ -29,12 +29,15 @@ function alreadyTagged(opening: t.JSXOpeningElement): boolean {
   );
 }
 
-export function injectLocTags(code: string, slideId?: string): string | null {
+export function injectLocTags(
+  code: string,
+  slideId?: string,
+  revision = slideId && editorSourceRevision(code),
+): string | null {
   const ast = tryParse(code);
   if (!ast) return null;
 
   const insertions: { offset: number; text: string }[] = [];
-  const revision = slideId && editorSourceRevision(code);
   walkJsx(ast, (node) => {
     if (!t.isJSXElement(node) || !node.loc) return;
     const opening = node.openingElement;
@@ -99,9 +102,12 @@ export function locTagsPlugin(opts: LocTagsPluginOptions): Plugin {
         !rest.length &&
         /^index\.[jt]sx?$/.test(entry) &&
         SLIDE_ID_RE.test(slideId);
-      const next = injectLocTags(code, broadcast ? slideId : undefined);
-      if (broadcast) {
-        const editor = { revision: editorSourceRevision(code), layout: pageLayoutOfSource(code) };
+      const revision = broadcast
+        ? editorSourceRevision(code, editorSlideInstance(slidesRoot, slideId))
+        : undefined;
+      const next = injectLocTags(code, broadcast ? slideId : undefined, revision);
+      if (revision) {
+        const editor = { revision, layout: pageLayoutOfSource(code) };
         return {
           code: `${next ?? code}\nexport const __openSlideEditor = ${JSON.stringify(editor)};\n`,
           map: null,

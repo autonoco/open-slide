@@ -6,7 +6,7 @@ import type { EditorActionRelay, EditorSaveDelivery } from '../app/lib/editor-ac
 import { parseSource } from '../editing/babel-walk.ts';
 import { pageLayoutOfSource } from '../editing/slide-ops.ts';
 import { validateMutationRequest } from '../http/request-guard.ts';
-import { actionOrigin, broadcastEditorActions, editorSourceRevision } from './editor-actions.ts';
+import { actionOrigin, broadcastEditorActions } from './editor-actions.ts';
 import { withFileLock } from './file-lock.ts';
 import { hasRecentWrite, recordWrite } from './recent-writes.ts';
 import { json, readBody, readSlideSource } from './routes/context.ts';
@@ -256,8 +256,8 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
                     editorClientId: opts.editorActionRelay
                       ? actionOrigin(body.editorClientId)
                       : undefined,
-                    baseRevision: editorSourceRevision(before),
-                    revision: editorSourceRevision(after),
+                    baseRevision: source.revision(slideId, before),
+                    revision: source.revision(slideId, after),
                     actions: [],
                   },
                   opts.editorActionRelay,
