@@ -326,6 +326,10 @@
       void response.body?.cancel();
       throw new Error('Expected JavaScript, got HTTP ' + response.status);
     }
+    if (response.headers.get('x-qa-bundle-source') !== 'r2') {
+      await response.body?.cancel();
+      throw new Error('Missing direct R2 response marker');
+    }
     const bytes = await response.arrayBuffer();
     const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
     const advertised = response.headers.get('content-digest')?.match(/sha-256=:([^:]+):/i)?.[1];
@@ -345,59 +349,31 @@
     try {
       const scripts = [...author.contentDocument.querySelectorAll('script[type="module"][src]')]
         .map(script => new URL(script.src));
-      const resources = clock(author).getEntriesByType('resource').map(entry => new URL(entry.name));
-      const original = resources.filter(url => url.pathname.endsWith('/node_modules/.vite/deps/@dnd-kit_utilities.js'));
-      const targets = [...new Set([...scripts, ...original]
-        .filter(url => url.origin === location.origin)
-        .map(url => url.href))];
-      if (targets.length === 0) throw new Error('The editor has not loaded any script entry points.');
-      const results = [];
-      for (const href of targets) {
-        const first = await hashAsset(href);
-        const count = Math.min(20, Math.max(1, Math.floor((128 * 1024 * 1024) / (40 * first.bytes))));
-        let attempted = 0;
-        let valid = 0;
-        let bodyChanges = 0;
-        let digestMismatches = 0;
-        const hashes = new Set();
-        const advertised = new Set();
-        const lengths = new Set();
-        const failures = new Map();
-        let mismatchSample;
-        for (let round = 0; round < count; round++) {
-          const batch = await Promise.allSettled(Array.from({ length: 40 }, () => hashAsset(href)));
-          attempted += batch.length;
-          for (const entry of batch) {
-            if (entry.status !== 'fulfilled') {
-              const failure = entry.reason.message || entry.reason.name;
-              failures.set(failure, (failures.get(failure) ?? 0) + 1);
-              continue;
-            }
-            const item = entry.value;
-            valid++;
-            lengths.add(item.bytes);
-            hashes.add(item.hash);
-            if (item.hash !== first.hash) bodyChanges++;
-            if (item.advertised !== undefined) advertised.add(item.advertised);
-            if (item.digestMatches === false) {
-              digestMismatches++;
-              mismatchSample ??= item;
-            }
-          }
-          if (batch.some(entry => entry.status === 'rejected')) break;
-        }
-        results.push(
-          new URL(href).pathname + ': ' + valid + '/' + attempted + ' JavaScript responses, ' +
-          hashes.size + ' body hashes (' + bodyChanges + ' differed from the reference), ' +
-          advertised.size + ' advertised hashes, ' + digestMismatches + ' body/header mismatches. ' +
-          'Lengths: ' + [...lengths].join(', ') + ' bytes. ' +
-          (failures.size ? 'Failures: ' + [...failures].map(([name, n]) => n + ' × ' + name).join(', ') + '. ' : '') +
-          (mismatchSample ? 'Example Ray ' + mismatchSample.ray + '. ' : '') +
-          'Reference SHA-256: ' + first.hash + '.',
-        );
-      }
-      if (!original.length) results.push('The original Vite dependency was not requested on this bundled page.');
-      checksums.textContent = results.join(' ');
+      const targets = scripts.filter(url => url.origin === location.origin &&
+        /^\/assets\/qa-editor-[a-f0-9]{64}\.js$/.test(url.pathname)).map(url => url.href);
+      if (targets.length !== 1) throw new Error('Expected one R2 editor bundle.');
+      const [href] = targets;
+      const first = await hashAsset(href);
+      const expected = new URL(href).pathname.slice('/assets/qa-editor-'.length, -3);
+      if (first.hash !== expected || !first.digestMatches) throw new Error('R2 reference checksum failed.');
+      const start = performance.now();
+      const batch = await Promise.allSettled(Array.from({ length: 40 }, () =>
+        hashAsset(`${href}?sample=${crypto.randomUUID()}`)));
+      const elapsed = Math.round(performance.now() - start);
+      const responses = batch.filter(entry => entry.status === 'fulfilled').map(entry => entry.value);
+      const failures = batch.filter(entry => entry.status === 'rejected').map(entry => entry.reason.message);
+      const rays = new Set(responses.map(item => item.ray).filter(Boolean));
+      const hashes = new Set(responses.map(item => item.hash));
+      const lengths = new Set(responses.map(item => item.bytes));
+      const mismatches = responses.filter(item => !item.digestMatches || item.hash !== expected);
+      checksums.textContent = [
+        `Direct R2 · ${elapsed} ms · ${rays.size} Ray IDs · ${responses.length}/40 JavaScript responses.`,
+        `${hashes.size} body hashes, ${mismatches.length} checksum mismatches.`,
+        `Lengths: ${[...lengths].join(', ')} bytes.`,
+        failures.length ? `${failures.length} failed · ${[...new Set(failures)].join(', ')}.` : '',
+        mismatches.length ? `Example Ray ${mismatches[0].ray}.` : '',
+        `Reference SHA-256: ${expected}.`,
+      ].join(' ');
     } catch (error) {
       checksums.textContent = error.message;
     } finally {

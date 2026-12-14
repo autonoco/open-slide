@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -70,6 +71,33 @@ config.plugins = [
     enforce: 'pre',
     transform(_source, id) {
       if (id.split('?')[0] === compiledFile) slideTransforms++;
+    },
+    transformIndexHtml: {
+      order: 'post',
+      async handler(html, context) {
+        if (!context.bundle) return;
+        const entry = context.bundle['assets/index.js'];
+        const source = 'src="/assets/index.js"';
+        if (entry?.type !== 'chunk' || !html.includes(source)) {
+          throw new Error('Expected the bundled editor entry in Vite output');
+        }
+        const bytes = Buffer.from(entry.code);
+        const digest = createHash('sha256').update(bytes).digest();
+        const asset = `/assets/qa-editor-${digest.toString('hex')}.js`;
+        const result = await fetch(`http://workspace.internal${asset}`, {
+          method: 'PUT',
+          body: bytes,
+          redirect: 'error',
+          signal: AbortSignal.timeout(30000),
+        });
+        if (result.status !== 204) {
+          throw new Error(`Editor bundle upload returned HTTP ${result.status}`);
+        }
+        return html.replace(
+          source,
+          `integrity="sha256-${digest.toString('base64')}" src="${asset}"`,
+        );
+      },
     },
     configureServer(server) {
       server.middlewares.use((request, _response, next) => {
