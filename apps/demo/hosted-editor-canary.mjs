@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -7,6 +6,9 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createViteConfig } from '@open-slide/core/vite';
 
+import { editorPublisher } from './hosted-editor-publisher.mjs';
+
+const publisher = editorPublisher();
 const coreRequire = createRequire(import.meta.resolve('@open-slide/core/vite'));
 const { createServer } = await import(pathToFileURL(coreRequire.resolve('vite')).href);
 
@@ -81,22 +83,7 @@ config.plugins = [
         if (entry?.type !== 'chunk' || !html.includes(source)) {
           throw new Error('Expected the bundled editor entry in Vite output');
         }
-        const bytes = Buffer.from(entry.code);
-        const digest = createHash('sha256').update(bytes).digest();
-        const asset = `/assets/qa-editor-${digest.toString('hex')}.js`;
-        const result = await fetch(`http://workspace.internal${asset}`, {
-          method: 'PUT',
-          body: bytes,
-          redirect: 'error',
-          signal: AbortSignal.timeout(30000),
-        });
-        if (result.status !== 204) {
-          throw new Error(`Editor bundle upload returned HTTP ${result.status}`);
-        }
-        return html.replace(
-          source,
-          `integrity="sha256-${digest.toString('base64')}" src="${asset}"`,
-        );
+        return html.replace(source, await publisher.stage(entry.code));
       },
     },
     configureServer(server) {
@@ -108,6 +95,17 @@ config.plugins = [
       });
       server.middlewares.use(async (request, response, next) => {
         const url = new URL(request.url ?? '/', 'http://localhost');
+        if (
+          actor.getStore() &&
+          request.method === 'GET' &&
+          request.headers.accept?.includes('text/html')
+        ) {
+          try {
+            await publisher.open();
+          } catch (error) {
+            return next(error);
+          }
+        }
         if (url.pathname !== '/__actions' && url.pathname !== '/__actions/metrics') return next();
         response.setHeader('Cache-Control', 'private, no-store');
         if (!actor.getStore() || request.method !== 'GET') {
