@@ -140,7 +140,8 @@
     example.disabled = busy || test?.running || !ready;
     run.disabled = busy || test?.running || !ready;
     openFresh.disabled = busy || test?.running || !ready;
-    checksum.disabled = busy || test?.running || !source(author);
+    const bundle = author.contentDocument?.querySelector('script[type="module"][src^="/assets/qa-editor-"]');
+    checksum.disabled = busy || test?.running || !bundle;
     if (ready && result.textContent === 'Waiting for both clients…') {
       result.textContent = 'Both clients are ready.';
     }
