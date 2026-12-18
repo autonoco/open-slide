@@ -66,3 +66,23 @@ it('hashes the exact source in Worker builds and fails rather than publishing a 
     await expect(generateSlidesModule([entry], root, true)).resolves.toBeDefined();
   });
 });
+
+it('updates the dev slide import token when slide source changes on disk', async () => {
+  await withSlidesRoot(async (root) => {
+    const entry = await writeSlide(root, 'cover');
+    const first = (await generateSlidesModule([entry], root, true)).code;
+    await fs.writeFile(
+      entry,
+      `export const meta = { title: 'cover v2' };\nexport default [];\n`,
+      'utf8',
+    );
+    const second = (await generateSlidesModule([entry], root, true)).code;
+    const tokenOf = (code: string) => {
+      const match = code.match(/const slideImportTokens = (\{[^;]+\});/);
+      return match ? (JSON.parse(match[1]) as Record<string, string>).cover : undefined;
+    };
+    expect(tokenOf(first)).toMatch(/^[a-f0-9]{12}$/);
+    expect(tokenOf(second)).toMatch(/^[a-f0-9]{12}$/);
+    expect(tokenOf(second)).not.toBe(tokenOf(first));
+  });
+});

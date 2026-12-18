@@ -81,12 +81,15 @@ function extractMeta(src: string): ExtractedMeta {
   };
 }
 
-async function readSlideMeta(abs: string): Promise<ExtractedMeta> {
+async function readSlideFile(abs: string): Promise<{ meta: ExtractedMeta; devToken: string }> {
   try {
-    const src = await fs.readFile(abs, 'utf8');
-    return extractMeta(src);
+    const bytes = await fs.readFile(abs);
+    return {
+      meta: extractMeta(bytes.toString('utf8')),
+      devToken: createHash('sha256').update(bytes).digest('hex').slice(0, 12),
+    };
   } catch {
-    return { theme: null, createdAt: null };
+    return { meta: { theme: null, createdAt: null }, devToken: '0' };
   }
 }
 
@@ -118,12 +121,23 @@ export async function generateSlidesModule(
         !isDev && process.env.VITE_BUTTONS_WORKER_EDITOR === 'true'
           ? await fs.readFile(file)
           : null;
-      const meta = source ? extractMeta(source.toString('utf8')) : await readSlideMeta(file);
-      const sourceHash = source ? createHash('sha256').update(source).digest('hex') : '';
+      let meta: ExtractedMeta;
+      let sourceHash = '';
+      let devToken: string;
+      if (source) {
+        meta = extractMeta(source.toString('utf8'));
+        sourceHash = createHash('sha256').update(source).digest('hex');
+        devToken = sourceHash.slice(0, 12);
+      } else {
+        const read = await readSlideFile(file);
+        meta = read.meta;
+        devToken = read.devToken;
+      }
       return {
         id,
         importPath,
         sourceHash,
+        devToken,
         entryFile: path.basename(abs),
         theme: meta.theme,
         createdAt: parseCreatedAtMs(meta.createdAt),
@@ -148,7 +162,7 @@ export async function generateSlidesModule(
   }
   const themesJson = JSON.stringify(themesMap);
   const createdAtJson = JSON.stringify(createdAtMap);
-  const importTokens = JSON.stringify(Object.fromEntries(entries.map((e) => [e.id, 0])));
+  const importTokens = JSON.stringify(Object.fromEntries(entries.map((e) => [e.id, e.devToken])));
   const devRuntime = useDevUrls
     ? `
 const slideImportTokens = ${importTokens};
@@ -212,9 +226,19 @@ export function openSlidePlugin(opts: OpenSlidePluginOptions): Plugin {
     if (!/^index\.(tsx|jsx|ts|js)$/.test(parts[1])) return null;
     return parts[0];
   };
+  const invalidateSlideModules = (server: ViteDevServer, file: string) => {
+    const normalized = normalizePath(file);
+    const modules = server.moduleGraph.getModulesByFile(normalized);
+    if (modules) {
+      for (const mod of modules) server.moduleGraph.invalidateModule(mod);
+    }
+    const slidesMod = server.moduleGraph.getModuleById(resolved(SLIDES_VMOD));
+    if (slidesMod) server.moduleGraph.invalidateModule(slidesMod);
+  };
   let slideChangeTimer: ReturnType<typeof setTimeout> | null = null;
   const pendingSlideChanges = new Set<string>();
-  const queueSlideChanged = (server: ViteDevServer, id: string) => {
+  const queueSlideChanged = (server: ViteDevServer, id: string, file?: string) => {
+    if (file) invalidateSlideModules(server, file);
     pendingSlideChanges.add(id);
     if (slideChangeTimer) clearTimeout(slideChangeTimer);
     slideChangeTimer = setTimeout(() => {
@@ -309,17 +333,32 @@ if (import.meta.hot) {
       const slideId = slideIdForEntry(ctx.file);
       if (!slideId) return;
       if (bundledDev) return;
+      // Always invalidate cached slide and virtual-manifest modules so a fresh
+      // page load or headless preview never reads a stale transform from Vite.
+      invalidateSlideModules(ctx.server, ctx.file);
       // A speaker-note save writes the slide file itself. The notes plugin
       // records that write so we can recognise it here and skip the
       // `slide-changed` broadcast, which would otherwise bump the dev
       // cache-bust token and remount the slide canvas. Genuine source edits
       // are never recorded, so they keep full HMR behaviour.
       if (hasRecentWrite(ctx.file)) return [];
-      queueSlideChanged(ctx.server, slideId);
+      queueSlideChanged(ctx.server, slideId, ctx.file);
       return [];
     },
     configureServer(server) {
       const isSlideEntry = (p: string) => slideIdForEntry(p) !== null;
+
+      // Headless gallery capture (`/__documents`) and direct deck visits after an
+      // out-of-band file write (e.g. container `docker cp`) must never read a
+      // stale `virtual:open-slide/slides` token map.
+      server.middlewares.use((req, _res, next) => {
+        const pathname = req.url?.split('?', 1)[0] ?? '';
+        if (pathname === '/__documents' || pathname.startsWith('/s/')) {
+          const mod = server.moduleGraph.getModuleById(resolved(SLIDES_VMOD));
+          if (mod) server.moduleGraph.invalidateModule(mod);
+        }
+        next();
+      });
 
       let reloadTimer: ReturnType<typeof setTimeout> | null = null;
       const reload = () => {
@@ -341,6 +380,13 @@ if (import.meta.hot) {
         // module before answering; a reload here would race the client's own
         // navigation into the new slide.
         if (isSlideEntry(p) && !hasRecentWrite(p)) reload();
+      });
+      server.watcher.on('change', (p) => {
+        if (bundledDev) return;
+        const slideId = slideIdForEntry(p);
+        if (!slideId) return;
+        invalidateSlideModules(server, p);
+        if (!hasRecentWrite(p)) queueSlideChanged(server, slideId, p);
       });
       server.watcher.on('unlink', (p) => {
         // A rename the dev server made itself is announced to clients, which
