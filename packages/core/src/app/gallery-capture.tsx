@@ -48,7 +48,7 @@ export default function GalleryCapture() {
     return (
       <div data-document-index={JSON.stringify({ version: 1, kind: 'slides', ids: slideIds })} />
     );
-  if (error) return <div data-document-error={error} />;
+  if (error !== null) return <div data-document-error={error || 'Slide render failed'} />;
   const FirstPage = slide?.default[0];
   return (
     <div
@@ -61,7 +61,12 @@ export default function GalleryCapture() {
       {FirstPage && (
         <PageErrorBoundary
           resetKeys={[id, slide]}
-          onError={(cause) => setError(cause instanceof Error ? cause.message : String(cause))}
+          onError={(cause) =>
+            setError(
+              (cause instanceof Error ? cause.message || String(cause) : String(cause)) ||
+                'Slide render failed',
+            )
+          }
         >
           <SlideCanvas flat freezeMotion design={slide?.design}>
             <SlidePageProvider index={0} total={slide?.default.length ?? 1}>

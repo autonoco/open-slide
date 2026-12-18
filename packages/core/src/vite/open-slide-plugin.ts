@@ -351,8 +351,16 @@ if (import.meta.hot) {
       // Headless gallery capture (`/__documents`) and direct deck visits after an
       // out-of-band file write (e.g. container `docker cp`) must never read a
       // stale `virtual:open-slide/slides` token map.
+      const basePrefix =
+        server.config.base && server.config.base !== '/'
+          ? `/${server.config.base.replace(/^\/+|\/+$/g, '')}`
+          : '';
       server.middlewares.use((req, _res, next) => {
-        const pathname = req.url?.split('?', 1)[0] ?? '';
+        const rawPath = req.url?.split('?', 1)[0] ?? '';
+        const pathname =
+          basePrefix && (rawPath === basePrefix || rawPath.startsWith(`${basePrefix}/`))
+            ? rawPath.slice(basePrefix.length) || '/'
+            : rawPath;
         if (pathname === '/__documents' || pathname.startsWith('/s/')) {
           const mod = server.moduleGraph.getModuleById(resolved(SLIDES_VMOD));
           if (mod) server.moduleGraph.invalidateModule(mod);
