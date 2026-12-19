@@ -31,7 +31,7 @@ export function isImportFailure(error: unknown): boolean {
 export function cleanDevUrls(text: string): string {
   return text
     .replace(/\bhttps?:\/\/[^\s/]+\/(?:[^\s]*?\/)?@fs\//g, '/')
-    .replace(/\?t=\d+/g, '')
+    .replace(/[?&]t=[0-9a-f]+/g, '')
     .replace(/[?&]v=[0-9a-f]+/g, '');
 }
 

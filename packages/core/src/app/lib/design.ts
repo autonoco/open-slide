@@ -21,16 +21,23 @@ export type DesignSystem = {
   radius: number;
 };
 
-export function designToCssVars(d: DesignSystem): Record<string, string> {
+export function designToCssVars(
+  d: Partial<DesignSystem> | null | undefined,
+): Record<string, string> {
+  const palette = d?.palette;
+  const fonts = d?.fonts;
+  const typeScale = d?.typeScale;
+  const radius =
+    typeof d?.radius === 'number' && Number.isFinite(d.radius) ? d.radius : defaultDesign.radius;
   return {
-    '--osd-bg': d.palette.bg,
-    '--osd-text': d.palette.text,
-    '--osd-accent': d.palette.accent,
-    '--osd-font-display': d.fonts.display,
-    '--osd-font-body': d.fonts.body,
-    '--osd-size-hero': `${d.typeScale.hero}px`,
-    '--osd-size-body': `${d.typeScale.body}px`,
-    '--osd-radius': `${d.radius}px`,
+    '--osd-bg': palette?.bg ?? defaultDesign.palette.bg,
+    '--osd-text': palette?.text ?? defaultDesign.palette.text,
+    '--osd-accent': palette?.accent ?? defaultDesign.palette.accent,
+    '--osd-font-display': fonts?.display ?? defaultDesign.fonts.display,
+    '--osd-font-body': fonts?.body ?? defaultDesign.fonts.body,
+    '--osd-size-hero': `${typeScale?.hero ?? defaultDesign.typeScale.hero}px`,
+    '--osd-size-body': `${typeScale?.body ?? defaultDesign.typeScale.body}px`,
+    '--osd-radius': `${radius}px`,
   };
 }
 

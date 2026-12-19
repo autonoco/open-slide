@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { SlideCanvas } from './components/slide-canvas';
+import { PageErrorBoundary } from './components/slide-error';
 import { nextPaint } from './lib/dom';
 import { SlidePageProvider } from './lib/page-context';
 import { waitForDataWaitfor, waitForFonts } from './lib/print-ready';
@@ -47,7 +48,7 @@ export default function GalleryCapture() {
     return (
       <div data-document-index={JSON.stringify({ version: 1, kind: 'slides', ids: slideIds })} />
     );
-  if (error) return <div data-document-error={error} />;
+  if (error !== null) return <div data-document-error={error || 'Slide render failed'} />;
   const FirstPage = slide?.default[0];
   return (
     <div
@@ -58,11 +59,21 @@ export default function GalleryCapture() {
       data-document-count={slide?.default.length}
     >
       {FirstPage && (
-        <SlideCanvas flat freezeMotion design={slide?.design}>
-          <SlidePageProvider index={0} total={slide?.default.length ?? 1}>
-            <FirstPage />
-          </SlidePageProvider>
-        </SlideCanvas>
+        <PageErrorBoundary
+          resetKeys={[id, slide]}
+          onError={(cause) =>
+            setError(
+              (cause instanceof Error ? cause.message || String(cause) : String(cause)) ||
+                'Slide render failed',
+            )
+          }
+        >
+          <SlideCanvas flat freezeMotion design={slide?.design}>
+            <SlidePageProvider index={0} total={slide?.default.length ?? 1}>
+              <FirstPage />
+            </SlidePageProvider>
+          </SlideCanvas>
+        </PageErrorBoundary>
       )}
     </div>
   );
