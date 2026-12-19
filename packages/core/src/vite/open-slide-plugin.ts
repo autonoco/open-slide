@@ -356,14 +356,16 @@ if (import.meta.hot) {
           ? `/${server.config.base.replace(/^\/+|\/+$/g, '')}`
           : '';
       server.middlewares.use((req, _res, next) => {
-        const rawPath = req.url?.split('?', 1)[0] ?? '';
-        const pathname =
-          basePrefix && (rawPath === basePrefix || rawPath.startsWith(`${basePrefix}/`))
-            ? rawPath.slice(basePrefix.length) || '/'
-            : rawPath;
-        if (pathname === '/__documents' || pathname.startsWith('/s/')) {
-          const mod = server.moduleGraph.getModuleById(resolved(SLIDES_VMOD));
-          if (mod) server.moduleGraph.invalidateModule(mod);
+        if (!bundledDev) {
+          const rawPath = req.url?.split('?', 1)[0] ?? '';
+          const pathname =
+            basePrefix && (rawPath === basePrefix || rawPath.startsWith(`${basePrefix}/`))
+              ? rawPath.slice(basePrefix.length) || '/'
+              : rawPath;
+          if (pathname === '/__documents' || pathname.startsWith('/s/')) {
+            const mod = server.moduleGraph.getModuleById(resolved(SLIDES_VMOD));
+            if (mod) server.moduleGraph.invalidateModule(mod);
+          }
         }
         next();
       });
