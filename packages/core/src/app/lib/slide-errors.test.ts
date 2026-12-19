@@ -23,6 +23,14 @@ describe('cleanDevUrls', () => {
     ).toBe('at Cover (/Users/me/deck/slides/intro/index.tsx:12:7)');
   });
 
+  it('drops hex content-hash cache-busting params', () => {
+    expect(
+      cleanDevUrls(
+        'at Cover (http://localhost:5173/@fs/Users/me/deck/slides/intro/index.tsx?t=cb2fa644a683:12:7)',
+      ),
+    ).toBe('at Cover (/Users/me/deck/slides/intro/index.tsx:12:7)');
+  });
+
   it('handles a non-root base path', () => {
     expect(cleanDevUrls('http://127.0.0.1:4000/docs/@fs/srv/slides/a/index.tsx')).toBe(
       '/srv/slides/a/index.tsx',
@@ -99,6 +107,16 @@ describe('fromViteError with an Oxc parse error', () => {
     expect(info.message).toContain('[ slides/intro/index.tsx:9:3 ]');
     expect(info.file).toBe('/Users/me/deck/slides/intro/index.tsx');
     expect(info.loc).toEqual({ line: 9, column: 3 });
+  });
+  it('strips hex content-hash cache-busters from Oxc compile errors', () => {
+    const info = fromViteError({
+      message:
+        'Transform failed with 1 error:\n\n[PARSE_ERROR] Expected `>` but found `;`\n   ╭─[ slides/err-compile/index.tsx?t=cb2fa644a683:5:87 ]\n 5 │ const Only = () => <div;',
+      id: '/Users/me/deck/slides/err-compile/index.tsx?t=cb2fa644a683',
+    });
+    expect(info.message).toContain('[ slides/err-compile/index.tsx:5:87 ]');
+    expect(info.file).toBe('/Users/me/deck/slides/err-compile/index.tsx');
+    expect(info.loc).toEqual({ line: 5, column: 87 });
   });
 });
 
