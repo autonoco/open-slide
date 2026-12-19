@@ -50,6 +50,7 @@ function readStyleNumericDim(opening: t.JSXOpeningElement, key: 'width' | 'heigh
 }
 
 function buildPlaceholderReplacement(
+  local: string,
   hint: string,
   width: number | null,
   height: number | null,
@@ -57,10 +58,10 @@ function buildPlaceholderReplacement(
   const parts: string[] = [`hint=${formatJsxAttrValue(hint)}`];
   if (width != null) parts.push(`width={${width}}`);
   if (height != null) parts.push(`height={${height}}`);
-  return `<ImagePlaceholder ${parts.join(' ')} />`;
+  return `<${local} ${parts.join(' ')} />`;
 }
 
-function planEnsureImagePlaceholderImport(ast: t.File): Splice | null {
+function planPlaceholderBinding(ast: t.File): { local: string; splice?: Splice } {
   const readKind = (n: t.ImportDeclaration | t.ImportSpecifier) => n.importKind === 'type';
   const imports = findImports(ast);
   let valueImport: ImportInfo | null = null;
@@ -71,40 +72,81 @@ function planEnsureImagePlaceholderImport(ast: t.File): Splice | null {
       if (!t.isImportSpecifier(spec)) continue;
       const imported = spec.imported;
       const name = t.isIdentifier(imported) ? imported.name : imported.value;
-      if (name !== 'ImagePlaceholder') continue;
-      const specIsTypeOnly = readKind(spec) || declIsTypeOnly;
-      if (!specIsTypeOnly) return null;
+      if (name === 'ImagePlaceholder' && !declIsTypeOnly && !readKind(spec)) {
+        let shadowed = false;
+        walkAll(ast, (node) => {
+          if (
+            node !== spec.local &&
+            node !== spec.imported &&
+            t.isIdentifier(node) &&
+            node.name === spec.local.name
+          ) {
+            shadowed = true;
+          }
+        });
+        if (!shadowed) return { local: spec.local.name };
+      }
     }
     if (!declIsTypeOnly && !valueImport) valueImport = imp;
   }
+  const used = new Set<string>();
+  walkAll(ast, (node) => {
+    if (t.isIdentifier(node)) used.add(node.name);
+  });
+  let local = 'ImagePlaceholder';
+  for (let suffix = 2; used.has(local); suffix++) local = `ImagePlaceholder${suffix}`;
+  const specifier = local === 'ImagePlaceholder' ? local : `ImagePlaceholder as ${local}`;
   if (valueImport) {
     const node = valueImport.node;
     const lastSpec = node.specifiers[node.specifiers.length - 1];
     if (lastSpec && t.isImportSpecifier(lastSpec)) {
       const insertAt = lastSpec.end ?? 0;
-      return { from: insertAt, to: insertAt, text: ', ImagePlaceholder' };
+      return { local, splice: { from: insertAt, to: insertAt, text: `, ${specifier}` } };
     }
     if (lastSpec && t.isImportDefaultSpecifier(lastSpec)) {
       const insertAt = lastSpec.end ?? 0;
-      return { from: insertAt, to: insertAt, text: ', { ImagePlaceholder }' };
+      return { local, splice: { from: insertAt, to: insertAt, text: `, { ${specifier} }` } };
     }
-    const insertAt = (node.source.start ?? 0) - 'from '.length;
-    return { from: insertAt, to: insertAt, text: '{ ImagePlaceholder } ' };
   }
   return {
-    from: 0,
-    to: 0,
-    text: "import { ImagePlaceholder } from '@open-slide/core';\n",
+    local,
+    splice: { from: 0, to: 0, text: `import { ${specifier} } from '@open-slide/core';\n` },
   };
 }
 
-export function findAssetUsages(source: string, assetPath: string): number {
+type AssetImport = string | ((specifier: string) => boolean);
+
+function matchesAssetImport(specifier: string, asset: AssetImport): boolean {
+  return typeof asset === 'function'
+    ? asset(specifier)
+    : specifier === asset || specifier.startsWith(`${asset}?`);
+}
+
+export function managedAssetImports(source: string): string[] {
+  const ast = parseSource(source);
+  if (!ast) return [];
+  return findImports(ast)
+    .filter((item) => item.node.importKind !== 'type')
+    .map((item) => item.source)
+    .filter((specifier) => specifier.startsWith('@assets/') || specifier.startsWith('./assets/'));
+}
+
+export function hasAssetImport(source: string, assetPath: AssetImport): boolean {
+  const ast = parseSource(source);
+  if (!ast) return typeof assetPath === 'function' ? true : source.includes(assetPath);
+  return findImports(ast).some((item) => matchesAssetImport(item.source, assetPath));
+}
+
+export function findAssetUsages(source: string, assetPath: AssetImport): number {
   const ast = parseSource(source);
   if (!ast) return 0;
-  const imports = findImports(ast);
-  const target = imports.find((imp) => imp.source === assetPath && imp.defaultIdent);
-  if (!target?.defaultIdent) return 0;
-  return collectImgSrcUses(ast, target.defaultIdent).length;
+  let count = 0;
+  for (const item of findImports(ast)) {
+    if (item.defaultIdent && matchesAssetImport(item.source, assetPath)) {
+      count += collectImgSrcUses(ast, item.defaultIdent).length;
+    }
+  }
+  return count;
 }
 
 export function findReferencedAssets(source: string, assetPaths: readonly string[]): Set<string> {
@@ -117,8 +159,11 @@ export function findReferencedAssets(source: string, assetPaths: readonly string
   const importLocals = new Set<t.Identifier>();
   for (const imp of findImports(ast)) {
     if (!imp.defaultIdent) continue;
-    if (!wanted.has(imp.source)) continue;
-    identToPath.set(imp.defaultIdent, imp.source);
+    const matched = wanted.has(imp.source)
+      ? imp.source
+      : assetPaths.find((assetPath) => matchesAssetImport(imp.source, assetPath));
+    if (!matched) continue;
+    identToPath.set(imp.defaultIdent, matched);
     for (const spec of imp.node.specifiers) {
       if (t.isImportDefaultSpecifier(spec) && spec.local.name === imp.defaultIdent) {
         importLocals.add(spec.local);
@@ -136,13 +181,16 @@ export function findReferencedAssets(source: string, assetPaths: readonly string
   return referenced;
 }
 
-export function applyRevertAsset(source: string, assetPath: string): ApplyEditResult {
+export function applyRevertAsset(source: string, assetPath: AssetImport): ApplyEditResult {
   const ast = parseSource(source);
   if (!ast) return { ok: false, status: 422, error: 'could not parse source' };
 
-  const imports = findImports(ast);
-  const target = imports.find((imp) => imp.source === assetPath && imp.defaultIdent);
-  if (!target?.defaultIdent) return { ok: true, source };
+  const matches = findImports(ast).filter((item) => matchesAssetImport(item.source, assetPath));
+  if (!matches.length) return { ok: true, source };
+  const [target] = matches;
+  if (matches.length !== 1 || !target.defaultIdent || target.node.specifiers.length !== 1) {
+    return { ok: false, status: 422, error: 'Remove this asset import from the slide source.' };
+  }
   const identifier = target.defaultIdent;
 
   const importLocal = (() => {
@@ -158,8 +206,18 @@ export function applyRevertAsset(source: string, assetPath: string): ApplyEditRe
 
   let foreign = false;
   walkAll(ast, (n) => {
-    if (!t.isIdentifier(n) || n.name !== identifier) return;
-    if (!allowed.has(n)) foreign = true;
+    if (t.isIdentifier(n) && n.name === identifier && !allowed.has(n)) foreign = true;
+    if (t.isJSXOpeningElement(n)) {
+      let name = n.name;
+      while (t.isJSXMemberExpression(name)) name = name.object;
+      if (
+        t.isJSXIdentifier(name) &&
+        name.name === identifier &&
+        (t.isJSXMemberExpression(n.name) || !t.react.isCompatTag(name.name))
+      ) {
+        foreign = true;
+      }
+    }
   });
   if (foreign) {
     return {
@@ -170,13 +228,19 @@ export function applyRevertAsset(source: string, assetPath: string): ApplyEditRe
   }
 
   const splices: Splice[] = [];
+  const binding = imgUses.length ? planPlaceholderBinding(ast) : null;
 
   for (const use of imgUses) {
     const opening = use.element.openingElement;
     const hint = readJsxStringAttr(opening, 'alt') ?? '';
     const width = readStyleNumericDim(opening, 'width');
     const height = readStyleNumericDim(opening, 'height');
-    splices.push(spliceRange(use.element, buildPlaceholderReplacement(hint, width, height)));
+    splices.push(
+      spliceRange(
+        use.element,
+        buildPlaceholderReplacement(binding?.local ?? 'ImagePlaceholder', hint, width, height),
+      ),
+    );
   }
 
   const importNode = target.node;
@@ -185,8 +249,7 @@ export function applyRevertAsset(source: string, assetPath: string): ApplyEditRe
   if (source[importTo] === '\n') importTo += 1;
   splices.push({ from: importFrom, to: importTo, text: '' });
 
-  const ensureSplice = planEnsureImagePlaceholderImport(ast);
-  if (ensureSplice) splices.push(ensureSplice);
+  if (binding?.splice) splices.push(binding.splice);
 
   return applySplices(source, splices);
 }

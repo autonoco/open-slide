@@ -1,5 +1,7 @@
 import type { Connect } from 'vite';
 
+export type EditorRequestAuthorizer = (req: Connect.IncomingMessage) => boolean | Promise<boolean>;
+
 type MutationRequestValidationResult = { ok: true } | { ok: false; status: number; error: string };
 
 function headerValue(req: Connect.IncomingMessage, name: string): string | null {

@@ -2,18 +2,23 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as t from '@babel/types';
 import type { Plugin, ViteDevServer } from 'vite';
+import type { EditorActionRelay, EditorSaveDelivery } from '../app/lib/editor-action-protocol.ts';
 import { parseSource } from '../editing/babel-walk.ts';
-import { pageLayoutOfSource, resolveSlideEntry } from '../editing/slide-ops.ts';
-import { validateMutationRequest } from '../http/request-guard.ts';
+import { pageLayoutOfSource } from '../editing/slide-ops.ts';
+import { type EditorRequestAuthorizer, validateMutationRequest } from '../http/request-guard.ts';
+import { actionOrigin, broadcastEditorActions, editorSourceRevision } from './editor-actions.ts';
+import type { ResolvePublicEditorPath } from './editor-source-boundary.ts';
 import { withFileLock } from './file-lock.ts';
 import { hasRecentWrite, recordWrite } from './recent-writes.ts';
 import { json, readBody, readSlideSource } from './routes/context.ts';
+import { slideSource } from './slide-source.ts';
 
 type NotesBody = {
   slideId?: string;
   index?: number;
   text?: string;
   layout?: string;
+  editorClientId?: string;
 };
 
 export type ApplyNotesEditResult =
@@ -146,7 +151,7 @@ export function applyNotesEdit(source: string, index: number, text: string): App
 }
 
 export type SaveNotesResult =
-  | { ok: true; changed: boolean }
+  | { ok: true; changed: boolean; delivery?: EditorSaveDelivery | Promise<EditorSaveDelivery> }
   | { ok: false; status: number; error: string; layout?: string };
 
 export function readPageLayout(file: string): Promise<string | null> {
@@ -161,8 +166,16 @@ export function saveNotes(
   index: number,
   text: string,
   layout?: string,
+  options?: {
+    onWrite: (
+      before: string,
+      after: string,
+    ) => Promise<{ delivery: EditorSaveDelivery | Promise<EditorSaveDelivery> }>;
+    isRetired?: () => Promise<boolean>;
+  },
 ): Promise<SaveNotesResult> {
   return withFileLock(file, async () => {
+    if (await options?.isRetired?.()) return { ok: false, status: 404, error: 'slide not found' };
     const source = await readSlideSource(file);
     if (source === null) return { ok: false, status: 404, error: 'slide not found' };
     if (layout !== undefined) {
@@ -182,6 +195,8 @@ export function saveNotes(
     if (changed) {
       recordWrite(file);
       await fs.writeFile(file, result.source, 'utf8');
+      const saved = await options?.onWrite(source, result.source);
+      return { ok: true, changed, ...saved };
     }
     return { ok: true, changed };
   });
@@ -190,10 +205,20 @@ export function saveNotes(
 export type NotesPluginOptions = {
   userCwd: string;
   slidesDir?: string;
+  editorActionBroadcasts?: boolean;
+  editorActionSourceDir?: string;
+  editorActionRelay?: EditorActionRelay;
+  authorizeEditorRequest?: EditorRequestAuthorizer;
+  resolvePublicEditorPath?: ResolvePublicEditorPath;
 };
 
 export function notesPlugin(opts: NotesPluginOptions): Plugin {
-  const slidesRoot = path.resolve(opts.userCwd, opts.slidesDir ?? 'slides');
+  const publishedRoot = path.resolve(opts.userCwd, opts.slidesDir ?? 'slides');
+  const source = slideSource(
+    publishedRoot,
+    opts.editorActionSourceDir && path.resolve(opts.userCwd, opts.editorActionSourceDir),
+  );
+  const published = slideSource(publishedRoot);
 
   return {
     name: 'open-slide:notes',
@@ -211,9 +236,15 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
         if (url.pathname !== '/') return next();
         if (method === 'GET') {
           try {
-            const file = resolveSlideEntry(slidesRoot, url.searchParams.get('slideId') ?? '');
+            const requestedId = url.searchParams.get('slideId') ?? '';
+            if (!published.entry(requestedId)) return json(res, 400, { error: 'invalid slideId' });
+            const slideId = (await source.publishedSlideId(requestedId)) ?? requestedId;
+            const editor =
+              opts.editorActionSourceDir && (await opts.authorizeEditorRequest?.(req)) === true;
+            const file = (editor ? source : published).entry(slideId);
             if (!file) return json(res, 400, { error: 'invalid slideId' });
-            const layout = await readPageLayout(file);
+            const readable = editor ? file : await (opts.resolvePublicEditorPath?.(file) ?? file);
+            const layout = readable ? await readPageLayout(readable) : null;
             if (layout === null) return json(res, 404, { error: 'slide not found' });
             return json(res, 200, { layout });
           } catch (err) {
@@ -226,20 +257,69 @@ export function notesPlugin(opts: NotesPluginOptions): Plugin {
 
         try {
           const body = (await readBody(req)) as NotesBody;
-          const slideId = body.slideId ?? '';
-          const file = resolveSlideEntry(slidesRoot, slideId);
-          if (!file) return json(res, 400, { error: 'invalid slideId' });
-          if (typeof body.index !== 'number') return json(res, 400, { error: 'missing index' });
-          if (typeof body.text !== 'string') return json(res, 400, { error: 'missing text' });
-          if (body.layout !== undefined && typeof body.layout !== 'string') {
+          const { slideId: requestedId = '', index, text, layout, editorClientId } = body;
+          if (!source.entry(requestedId)) return json(res, 400, { error: 'invalid slideId' });
+          if (typeof index !== 'number') return json(res, 400, { error: 'missing index' });
+          if (typeof text !== 'string') return json(res, 400, { error: 'missing text' });
+          if (layout !== undefined && typeof layout !== 'string') {
             return json(res, 400, { error: 'invalid layout' });
           }
 
-          const result = await saveNotes(file, body.index, body.text, body.layout);
-          if (!result.ok) {
+          const result = await source.withCurrentSlide<SaveNotesResult | undefined>(
+            requestedId,
+            async (slideId, file, instance) => {
+              const relay = opts.editorActionRelay;
+              const alreadyPublished = !opts.editorActionSourceDir;
+              const onWrite =
+                opts.editorActionSourceDir || opts.editorActionBroadcasts
+                  ? async (before: string, after: string) => {
+                      const message = {
+                        slideId,
+                        editorClientId: actionOrigin(editorClientId),
+                        baseRevision: editorSourceRevision(before, instance),
+                        revision: editorSourceRevision(after, instance),
+                        actions: [],
+                      };
+                      if (relay && message.editorClientId) {
+                        return {
+                          delivery: source.relaySavedActions(server, message, relay, instance),
+                        };
+                      }
+                      if (!relay && alreadyPublished) {
+                        const receipt = await broadcastEditorActions(server, message, {
+                          alreadyPublished,
+                        });
+                        if (receipt?.editorClientId)
+                          return { delivery: { editorActions: receipt } };
+                      }
+                      return { delivery: await source.publishForResponse(server, slideId, after) };
+                    }
+                  : undefined;
+              return saveNotes(
+                file,
+                index,
+                text,
+                layout,
+                onWrite && {
+                  onWrite,
+                  isRetired: alreadyPublished ? undefined : () => source.hasRetired(slideId),
+                },
+              );
+            },
+            (status) => {
+              json(res, status, {
+                error:
+                  status === 404
+                    ? 'slide not found'
+                    : 'The slide was replaced. Reopen it to edit notes.',
+              });
+            },
+          );
+          if (!result) return;
+          if (!result.ok)
             return json(res, result.status, { error: result.error, layout: result.layout });
-          }
-          return json(res, 200, { ok: true, changed: result.changed });
+          const { delivery, ...savedNote } = result;
+          return json(res, 200, { ...savedNote, ...(await delivery) });
         } catch (err) {
           json(res, 500, { error: String((err as Error).message ?? err) });
         }

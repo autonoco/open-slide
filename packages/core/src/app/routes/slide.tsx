@@ -109,6 +109,7 @@ import { SlideErrorBanner, SlideErrorScreen } from '../components/slide-error';
 import { isDeckWarmed, markDeckWarmed, SlidePreloadLayer } from '../components/slide-preload-layer';
 import { SlideTransitionLayer } from '../components/slide-transition-layer';
 import { type ThumbnailActions, ThumbnailRail } from '../components/thumbnail-rail';
+import type { SlidePublicationResult } from '../lib/editor-action-protocol';
 import { exportSlideAsHtml } from '../lib/export-html';
 import { exportSlideAsPdf, isSafari, type PdfExportProgress } from '../lib/export-pdf';
 import {
@@ -116,10 +117,11 @@ import {
   exportSlideAsPptx,
   type PptxExportProgress,
 } from '../lib/export-pptx';
-import { changeNotesPages } from '../lib/inspector/use-notes';
+import { changeNotesPages, PageChangeRejected } from '../lib/inspector/use-notes';
 import type { SlideModule } from '../lib/sdk';
 import { embedCode, embedUrl } from '../lib/share-links';
 import { getPageError, usePageErrorsVersion } from '../lib/slide-errors';
+import { offerSlidePublication } from '../lib/slide-publication';
 import { usePrefersReducedMotion } from '../lib/use-prefers-reduced-motion';
 import { useSlideModule } from '../lib/use-slide-module';
 
@@ -195,6 +197,16 @@ export function Slide() {
   const { renameSlide } = useFolders();
   const slideViewportRef = useRef<HTMLElement>(null);
   const t = useLocale();
+  const [navigation] = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[];
+  const base = new URL(import.meta.env.BASE_URL, window.location.origin).pathname;
+  const staleNavigation =
+    navigation && new URL(navigation.name).pathname.replace(/\/$/, '') === `${base}s/${slideId}`
+      ? navigation.serverTiming?.find((metric) => metric.name === 'open-slide-stale')
+      : undefined;
+  const publishedRevision = slide?.__openSlideEditor?.revision;
+  const openedStale =
+    staleNavigation && (!publishedRevision || publishedRevision === staleNavigation.description);
+
   const isMobile = useIsMobile();
   const compactToolbar = useMediaQuery('(max-width: 1023.98px)');
   const narrowToolbar = useMediaQuery('(max-width: 639.98px)');
@@ -251,13 +263,16 @@ export function Slide() {
 
   const routedRef = useRef(slideId);
   routedRef.current = slideId;
-  const modulePages = useMemo(() => slide?.default ?? [], [slide]);
+  const moduleDeck = useMemo(
+    () => ({ pages: slide?.default ?? [], layout: slide?.__openSlideEditor?.layout }),
+    [slide],
+  );
   // Tagged with its deck: right after a route change the old deck's module is
   // still loaded under the new slideId.
-  const [deck, setDeck] = useState({ slideId, pages: modulePages });
+  const [deck, setDeck] = useState({ slideId, ...moduleDeck });
   useEffect(() => {
-    setDeck({ slideId: routedRef.current, pages: modulePages });
-  }, [modulePages]);
+    setDeck({ slideId: routedRef.current, ...moduleDeck });
+  }, [moduleDeck]);
   const pages = deck.pages;
   const pageCount = pages.length;
   const rawIndex = Number(searchParams.get('p') ?? '1') - 1;
@@ -319,39 +334,64 @@ export function Slide() {
   const indexRef = useRef(index);
   indexRef.current = index;
 
-  // Notes can be mid-save when a page op is asked for, so the op is planned from
-  // the pages and position current once those writes settle, and dropped if the
-  // route has moved to another deck by then.
+  // Waiting for note writes must not let a page command retarget a changed layout.
   const changePages = useCallback(
-    (plan: (order: number[]) => PagePlan | null) =>
-      changeNotesPages(slideId, () => {
-        const { slideId: owner, pages: before } = deckRef.current;
-        if (routedRef.current !== slideId || owner !== slideId) return null;
+    (plan: (order: number[]) => PagePlan | null) => {
+      const clicked = deckRef.current;
+      const { pages: before, layout: visibleLayout } = clicked;
+      const next = plan(before.map((_, i) => i));
+      if (!next || clicked.slideId !== slideId) return Promise.resolve(false);
+      return changeNotesPages(slideId, () => {
+        const previous = deckRef.current;
+        if (routedRef.current !== slideId) return null;
+        const layoutChanged =
+          visibleLayout === undefined
+            ? previous.pages !== before
+            : previous.layout !== visibleLayout;
+        if (layoutChanged) {
+          throw new PageChangeRejected('The page layout changed. Try again on the current pages.');
+        }
         const at = indexRef.current;
-        const next = plan(before.map((_, i) => i));
-        if (!next) return null;
-        const moved = next.order.map((i) => before[i] ?? PendingPage);
+        const moved = next.order.map((i) => previous.pages[i] ?? PendingPage);
         const position = next.order.indexOf(at);
         const nextIndex = position < 0 ? Math.min(at, next.order.length - 1) : position;
         return {
           order: next.order,
           apply: async () => {
-            setDeck({ slideId, pages: moved });
+            setDeck({ ...previous, pages: moved });
             if (nextIndex !== at) showPage(nextIndex);
-            const res = await fetch(next.request, next.init);
-            const body = (await res.json().catch(() => ({ error: res.statusText }))) as {
+            const headers = new Headers(next.init.headers);
+            if (visibleLayout) headers.set('x-open-slide-page-layout', visibleLayout);
+            const res = await fetch(next.request, { ...next.init, headers });
+            const body = (await res
+              .json()
+              .catch(() => ({ error: res.statusText }))) as SlidePublicationResult & {
               error?: string;
               layout?: string;
+              pageRevision?: string;
             };
-            if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+            if (!res.ok) {
+              const message = body.error ?? `HTTP ${res.status}`;
+              if (res.status >= 400 && res.status < 500) throw new PageChangeRejected(message);
+              throw new Error(message);
+            }
+            if (routedRef.current === slideId) {
+              offerSlidePublication(slideId, 'Page changes saved. Publication is pending.', body);
+              if (body.published !== false && body.pageRevision) {
+                setDeck((current) =>
+                  current.pages === moved ? { ...current, layout: body.pageRevision } : current,
+                );
+              }
+            }
             return body.layout;
           },
           revert: () => {
-            setDeck((current) => (current.pages === moved ? { slideId, pages: before } : current));
+            setDeck((current) => (current.pages === moved ? previous : current));
             if (nextIndex !== at && routedRef.current === slideId) showPage(at);
           },
         };
-      }),
+      });
+    },
     [slideId, showPage],
   );
 
@@ -1037,6 +1077,12 @@ export function Slide() {
               )}
             </div>
           </header>
+
+          {openedStale && (
+            <p role="status" className="px-4 py-2 text-sm text-muted-foreground">
+              {t.slide.stalePublishedSlide}
+            </p>
+          )}
 
           {view === 'assets' ? (
             <div className="min-h-0 flex-1 overflow-hidden md:mx-2 md:mb-2 md:rounded-[10px] md:bg-background md:shadow-edge md:ring-1 md:ring-foreground/[0.06]">

@@ -51,10 +51,13 @@ export function useSlideModule(slideId: string) {
         });
       }
     };
+    const handleBundledUpdate = (event: Event) => handler((event as CustomEvent).detail);
     import.meta.hot.on('open-slide:slide-changed', handler);
+    window.addEventListener('open-slide:bundled-slide-changed', handleBundledUpdate);
     return () => {
       cancelled = true;
       import.meta.hot?.off('open-slide:slide-changed', handler);
+      window.removeEventListener('open-slide:bundled-slide-changed', handleBundledUpdate);
     };
   }, [slideId, reload]);
 

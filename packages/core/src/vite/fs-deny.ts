@@ -11,4 +11,6 @@ export const FS_DENY = [
   '.yarnrc.yml',
   '**/.git/**',
   '**/.open-slide/agent-sessions*',
+  '**/.open-slide-retired/**',
+  '**/.open-slide-stage-*/**',
 ];

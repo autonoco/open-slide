@@ -4,10 +4,12 @@ import path from 'node:path';
 import fg from 'fast-glob';
 import { normalizePath, type Plugin } from 'vite';
 import type { OpenSlideConfig } from '../config.ts';
+import type { ResolvePublicEditorPath } from './editor-source-boundary.ts';
 
 export type ThemesPluginOptions = {
   userCwd: string;
   config: OpenSlideConfig;
+  resolvePublicEditorPath?: ResolvePublicEditorPath;
 };
 
 const THEMES_VMOD = 'virtual:open-slide/themes';
@@ -68,16 +70,24 @@ async function findThemes(userCwd: string, themesDir: string): Promise<string[]>
   return hits.sort();
 }
 
-async function readTheme(mdAbs: string, themesRoot: string, userCwd: string): Promise<ParsedTheme> {
+async function readTheme(
+  mdAbs: string,
+  themesRoot: string,
+  userCwd: string,
+  resolvePublicEditorPath?: ResolvePublicEditorPath,
+): Promise<ParsedTheme | null> {
   const id = path.basename(mdAbs, '.md');
-  const raw = await fs.readFile(mdAbs, 'utf8');
+  const source = await (resolvePublicEditorPath?.(mdAbs) ?? mdAbs);
+  if (!source) return null;
+  const raw = await fs.readFile(source, 'utf8');
   const { fm, body } = parseFrontmatter(raw, id);
   const demoCandidates = [`${id}.demo.tsx`, `${id}.demo.jsx`, `${id}.demo.ts`, `${id}.demo.js`];
   let demoAbs: string | null = null;
   for (const cand of demoCandidates) {
     const p = path.join(themesRoot, cand);
-    if (existsSync(p)) {
-      demoAbs = p;
+    const candidate = await (resolvePublicEditorPath?.(p) ?? p);
+    if (candidate && existsSync(candidate)) {
+      demoAbs = candidate;
       break;
     }
   }
@@ -121,7 +131,7 @@ ${cases}
 }
 
 export function themesPlugin(opts: ThemesPluginOptions): Plugin {
-  const { userCwd, config } = opts;
+  const { userCwd, config, resolvePublicEditorPath } = opts;
   const themesDir = config.themesDir ?? 'themes';
   const themesRoot = path.resolve(userCwd, themesDir);
 
@@ -139,8 +149,13 @@ export function themesPlugin(opts: ThemesPluginOptions): Plugin {
     async load(id) {
       if (id !== resolved(THEMES_VMOD)) return null;
       const files = await findThemes(userCwd, themesDir);
-      const themes = await Promise.all(files.map((f) => readTheme(f, themesRoot, userCwd)));
-      return generateThemesModule(themes, isDev);
+      const themes = await Promise.all(
+        files.map((f) => readTheme(f, themesRoot, userCwd, resolvePublicEditorPath)),
+      );
+      return generateThemesModule(
+        themes.filter((theme) => theme !== null),
+        isDev,
+      );
     },
     configureServer(server) {
       const isThemeFile = (p: string) => {

@@ -26,7 +26,20 @@ export const LOCALE_OPTIONS: ReadonlyArray<{ id: LocaleId; label: string }> = [
 ];
 
 const STORAGE_KEY = 'open-slide:locale';
-const configLocale = config.locale as Locale | undefined;
+const customLocale = config.locale as Locale | undefined;
+const configLocale = customLocale && {
+  ...customLocale,
+  slide: {
+    ...customLocale.slide,
+    stalePublishedSlide: customLocale.slide.stalePublishedSlide ?? en.slide.stalePublishedSlide,
+  },
+  asset: {
+    ...customLocale.asset,
+    deleteAssetManualHint:
+      customLocale.asset.deleteAssetManualHint ?? en.asset.deleteAssetManualHint,
+    toastDeletePartial: customLocale.asset.toastDeletePartial ?? en.asset.toastDeletePartial,
+  },
+};
 
 function isLocaleId(value: string | null): value is LocaleId {
   return (

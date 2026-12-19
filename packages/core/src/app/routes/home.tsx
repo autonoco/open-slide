@@ -41,8 +41,9 @@ import { ALL_SLIDES_ID, DRAFT_ID } from '../components/sidebar/sidebar';
 import { SlideCanvas } from '../components/slide-canvas';
 import { SafePage } from '../components/slide-error';
 import { SlidePageProvider } from '../lib/page-context';
-import type { Folder, SlideModule } from '../lib/sdk';
-import { loadSlide, slideCreatedAt, slideIds } from '../lib/slides';
+import type { Folder } from '../lib/sdk';
+import { slideCreatedAt, slideIds } from '../lib/slides';
+import { useSlideModule } from '../lib/use-slide-module';
 import type { HomeOutletContext } from './home-shell';
 
 type SortKey = 'created-desc' | 'created-asc' | 'title-asc' | 'title-desc';
@@ -506,22 +507,10 @@ function SlideCard({
   onDelete: () => Promise<void> | void;
   onTitleResolved?: (id: string, title: string) => void;
 }) {
-  const [slide, setSlide] = useState<SlideModule | null>(null);
+  const { slide } = useSlideModule(id);
   const [dragging, setDragging] = useState(false);
   const [dialog, setDialog] = useState<DialogKind>(null);
   const tCard = useLocale();
-
-  useEffect(() => {
-    let cancelled = false;
-    loadSlide(id)
-      .then((mod) => {
-        if (!cancelled) setSlide(mod);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [id]);
 
   const FirstPage = slide?.default[0];
   const displayTitle = slide?.meta?.title ?? id;

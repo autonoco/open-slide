@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { settleUnsaved, unsavedStatus } from '@/lib/unsaved';
-import { cachedNotes, changeNotesPages, detachNotes } from './use-notes';
+import { cachedNotes, changeNotesPages, detachNotes, PageChangeRejected } from './use-notes';
 
 type Call = {
   url: string;
@@ -124,6 +124,25 @@ describe('notes across page changes', () => {
 
     await expect(change([0], 'failed')).rejects.toThrow('page op failed');
     expect(cachedNotes(slideId, 0)).toBe('kept');
+    expect(cachedNotes(slideId, 1)).toBe('second');
+    expect(await retry()).toEqual([{ slideId, index: 1, text: 'second', layout: 'L0' }]);
+  });
+
+  it('rolls back a rejected page change even when another editor changed the layout', async () => {
+    await failDetached(1, 'second');
+    const reverted = vi.fn();
+    await expect(
+      changeNotesPages(slideId, () => ({
+        order: [1, 0],
+        apply: async () => {
+          layout = 'another edit';
+          throw new PageChangeRejected('stale revision');
+        },
+        revert: reverted,
+      })),
+    ).rejects.toThrow('stale revision');
+    expect(reverted).toHaveBeenCalledOnce();
+    expect(cachedNotes(slideId, 0)).toBeUndefined();
     expect(cachedNotes(slideId, 1)).toBe('second');
     expect(await retry()).toEqual([{ slideId, index: 1, text: 'second', layout: 'L0' }]);
   });

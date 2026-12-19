@@ -13,6 +13,7 @@ export type SlideMeta = {
 
 export type SlideModule = {
   default: Page[];
+  __openSlideEditor?: { revision: string; layout: string };
   meta?: SlideMeta;
   design?: DesignSystem;
   // Index-aligned with `default`.

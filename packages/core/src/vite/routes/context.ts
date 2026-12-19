@@ -2,8 +2,10 @@ import fs from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { Connect } from 'vite';
-import { resolveSlideEntry } from '../../editing/slide-ops.ts';
+import type { EditorActionRelay } from '../../app/lib/editor-action-protocol.ts';
 import { foldersManifestPath } from '../../files/folders.ts';
+import type { EditorRequestAuthorizer } from '../../http/request-guard.ts';
+import type { ResolvePublicEditorPath } from '../editor-source-boundary.ts';
 
 export type ApiContext = {
   userCwd: string;
@@ -13,6 +15,11 @@ export type ApiContext = {
   manifestPath: string;
   coreVersion: string;
   agentEnabled: boolean;
+  editorActionBroadcasts: boolean;
+  editorActionSourceRoot?: string;
+  editorActionRelay?: EditorActionRelay;
+  authorizeEditorRequest?: EditorRequestAuthorizer;
+  resolvePublicEditorPath?: ResolvePublicEditorPath;
 };
 
 export type ApiPluginOptions = {
@@ -21,6 +28,11 @@ export type ApiPluginOptions = {
   assetsDir?: string;
   coreVersion: string;
   agentEnabled: boolean;
+  editorActionBroadcasts?: boolean;
+  editorActionSourceDir?: string;
+  editorActionRelay?: EditorActionRelay;
+  authorizeEditorRequest?: EditorRequestAuthorizer;
+  resolvePublicEditorPath?: ResolvePublicEditorPath;
 };
 
 export function makeContext(opts: ApiPluginOptions): ApiContext {
@@ -30,6 +42,9 @@ export function makeContext(opts: ApiPluginOptions): ApiContext {
   const slidesRoot = path.resolve(userCwd, slidesDir);
   const globalAssetsRoot = path.resolve(userCwd, assetsDir);
   const manifestPath = foldersManifestPath(slidesRoot);
+  const editorActionSourceRoot = opts.editorActionSourceDir
+    ? path.resolve(userCwd, opts.editorActionSourceDir)
+    : undefined;
   return {
     userCwd,
     slidesDir,
@@ -37,7 +52,12 @@ export function makeContext(opts: ApiPluginOptions): ApiContext {
     globalAssetsRoot,
     manifestPath,
     coreVersion: opts.coreVersion,
-    agentEnabled: opts.agentEnabled,
+    agentEnabled: opts.agentEnabled && !editorActionSourceRoot,
+    editorActionBroadcasts: opts.editorActionBroadcasts ?? false,
+    editorActionSourceRoot,
+    editorActionRelay: opts.editorActionRelay,
+    authorizeEditorRequest: opts.authorizeEditorRequest,
+    resolvePublicEditorPath: opts.resolvePublicEditorPath,
   };
 }
 
@@ -56,15 +76,17 @@ export async function readBody(
     const chunks: Buffer[] = [];
     let size = 0;
     req.on('data', (c: Buffer) => {
+      if (size > limit) return;
       size += c.length;
       if (size > limit) {
-        req.destroy();
+        chunks.length = 0;
         reject(new BodyTooLargeError());
         return;
       }
       chunks.push(c);
     });
     req.on('end', () => {
+      if (size > limit) return;
       const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw) return resolve({});
       try {
@@ -81,10 +103,6 @@ export function json(res: ServerResponse, status: number, body: unknown) {
   res.statusCode = status;
   res.setHeader('content-type', 'application/json');
   res.end(JSON.stringify(body));
-}
-
-export function resolveSlideEntryPath(ctx: ApiContext, slideId: string): string | null {
-  return resolveSlideEntry(ctx.slidesRoot, slideId);
 }
 
 export async function readSlideSource(file: string): Promise<string | null> {

@@ -1,10 +1,14 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Plugin } from 'vite';
+import type { ResolvePublicEditorPath } from './editor-source-boundary.ts';
 
 const id = 'virtual:open-slide/previews';
 
-export function publishedPreviewsPlugin(directory: string): Plugin {
+export function publishedPreviewsPlugin(
+  directory: string,
+  resolvePublicEditorPath?: ResolvePublicEditorPath,
+): Plugin {
   const indexPath = path.join(directory, 'index.json');
   let serving = false;
   return {
@@ -21,7 +25,9 @@ export function publishedPreviewsPlugin(directory: string): Plugin {
       this.addWatchFile(indexPath);
       let raw: string;
       try {
-        raw = await fs.readFile(indexPath, 'utf8');
+        const file = await (resolvePublicEditorPath?.(indexPath) ?? indexPath);
+        if (!file) return 'export default {};';
+        raw = await fs.readFile(file, 'utf8');
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'export default {};';
         throw error;
@@ -48,6 +54,9 @@ export function publishedPreviewsPlugin(directory: string): Plugin {
         if (typeof doc.thumbnail !== 'string' || !/^[a-f0-9]{64}\.png$/.test(doc.thumbnail))
           throw new Error('Invalid preview filename');
         const file = path.join(directory, doc.thumbnail);
+        if (resolvePublicEditorPath && !(await resolvePublicEditorPath(file))) {
+          throw new Error('Invalid preview image');
+        }
         const info = await fs.lstat(file).catch((cause: unknown) => {
           throw new Error(`Cannot read preview for ${doc.id}: ${doc.thumbnail}`, { cause });
         });

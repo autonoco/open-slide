@@ -7,6 +7,7 @@ import { loadConfigFromFile, normalizePath, type Plugin, type ViteDevServer } fr
 import type { OpenSlideConfig } from '../config.ts';
 import { SLIDE_ID_RE } from '../editing/slide-ops.ts';
 import { foldersManifestPath, readManifest } from '../files/folders.ts';
+import type { ResolvePublicEditorPath } from './editor-source-boundary.ts';
 import { hasRecentWrite } from './recent-writes.ts';
 
 export type { OpenSlideConfig };
@@ -15,6 +16,7 @@ export type OpenSlidePluginOptions = {
   userCwd: string;
   config: OpenSlideConfig;
   coreVersion: string;
+  resolvePublicEditorPath?: ResolvePublicEditorPath;
 };
 
 const CONFIG_FILE = 'open-slide.config.ts';
@@ -102,14 +104,21 @@ export async function generateSlidesModule(
   files: string[],
   slidesRoot: string,
   isDev: boolean,
+  bundledDev = false,
+  resolvePublicEditorPath?: ResolvePublicEditorPath,
 ): Promise<{ code: string; ignored: string[] }> {
+  const useDevUrls = isDev && !bundledDev;
   const scanned = await Promise.all(
     files.map(async (abs) => {
+      const file = await (resolvePublicEditorPath?.(abs) ?? abs);
+      if (!file) return null;
       const id = toId(abs, slidesRoot);
-      const importPath = isDev ? `@fs/${normalizePath(abs).replace(/^\/+/, '')}` : abs;
+      const importPath = useDevUrls ? `@fs/${normalizePath(abs).replace(/^\/+/, '')}` : abs;
       const source =
-        !isDev && process.env.VITE_BUTTONS_WORKER_EDITOR === 'true' ? await fs.readFile(abs) : null;
-      const meta = source ? extractMeta(source.toString('utf8')) : await readSlideMeta(abs);
+        !isDev && process.env.VITE_BUTTONS_WORKER_EDITOR === 'true'
+          ? await fs.readFile(file)
+          : null;
+      const meta = source ? extractMeta(source.toString('utf8')) : await readSlideMeta(file);
       const sourceHash = source ? createHash('sha256').update(source).digest('hex') : '';
       return {
         id,
@@ -126,8 +135,9 @@ export async function generateSlidesModule(
   // filesystem paths, and the editing routes — all guarded by SLIDE_ID_RE. Drop
   // folders with an unusable id instead of listing them as slides that then fail
   // every folder/edit action; `load` warns about each ignored folder.
-  const entries = scanned.filter((e) => SLIDE_ID_RE.test(e.id));
-  const ignored = scanned.filter((e) => !SLIDE_ID_RE.test(e.id)).map((e) => e.id);
+  const publicEntries = scanned.filter((entry) => entry !== null);
+  const entries = publicEntries.filter((e) => SLIDE_ID_RE.test(e.id));
+  const ignored = publicEntries.filter((e) => !SLIDE_ID_RE.test(e.id)).map((e) => e.id);
 
   const ids = JSON.stringify(entries.map((e) => e.id).sort());
   const themesMap: Record<string, string> = {};
@@ -139,7 +149,7 @@ export async function generateSlidesModule(
   const themesJson = JSON.stringify(themesMap);
   const createdAtJson = JSON.stringify(createdAtMap);
   const importTokens = JSON.stringify(Object.fromEntries(entries.map((e) => [e.id, 0])));
-  const devRuntime = isDev
+  const devRuntime = useDevUrls
     ? `
 const slideImportTokens = ${importTokens};
 if (import.meta.hot) {
@@ -152,10 +162,17 @@ if (import.meta.hot) {
   });
 }
 `
-    : '';
+    : bundledDev
+      ? `
+const updatedSlides = new Map();
+window.addEventListener('open-slide:bundled-slide-changed', ({ detail }) => {
+  updatedSlides.set(detail.slideIds[0], detail.module);
+});
+`
+      : '';
   const cases = entries
     .map((e) => {
-      const importExpr = isDev
+      const importExpr = useDevUrls
         ? `import(/* @vite-ignore */ import.meta.env.BASE_URL + ${JSON.stringify(`${e.importPath}?t=`)} + slideImportTokens[${JSON.stringify(e.id)}])`
         : `import(${JSON.stringify(e.importPath)})`;
       return `    case ${JSON.stringify(e.id)}: return ${importExpr};`;
@@ -170,7 +187,7 @@ export const slideSources = ${JSON.stringify(Object.fromEntries(entries.map((ent
 ${devRuntime}
 
 export async function loadSlide(id) {
-  switch (id) {
+${bundledDev ? '  if (updatedSlides.has(id)) return updatedSlides.get(id);\n' : ''}  switch (id) {
 ${cases}
     default: throw new Error('Slide not found: ' + id);
   }
@@ -180,12 +197,13 @@ ${cases}
 }
 
 export function openSlidePlugin(opts: OpenSlidePluginOptions): Plugin {
-  const { userCwd, config, coreVersion } = opts;
+  const { userCwd, config, coreVersion, resolvePublicEditorPath } = opts;
   const slidesDir = config.slidesDir ?? 'slides';
   const slidesRoot = path.resolve(userCwd, slidesDir);
   const manifestPath = foldersManifestPath(slidesRoot);
 
   let isDev = false;
+  let bundledDev = false;
   const slideIdForEntry = (p: string): string | null => {
     const rel = path.relative(slidesRoot, p);
     if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
@@ -225,6 +243,9 @@ export function openSlidePlugin(opts: OpenSlidePluginOptions): Plugin {
           },
         };
     },
+    configResolved(config) {
+      bundledDev = isDev && Boolean(config.experimental.bundledDev);
+    },
     resolveId(id) {
       if (id === SLIDES_VMOD) return resolved(SLIDES_VMOD);
       if (id === CONFIG_VMOD) return resolved(CONFIG_VMOD);
@@ -234,7 +255,13 @@ export function openSlidePlugin(opts: OpenSlidePluginOptions): Plugin {
     async load(id) {
       if (id === resolved(SLIDES_VMOD)) {
         const files = await findSlides(userCwd, slidesDir);
-        const { code, ignored } = await generateSlidesModule(files, slidesRoot, isDev);
+        const { code, ignored } = await generateSlidesModule(
+          files,
+          slidesRoot,
+          isDev,
+          bundledDev,
+          resolvePublicEditorPath,
+        );
         for (const slideId of ignored) {
           if (warnedInvalidSlideIds.has(slideId)) continue;
           warnedInvalidSlideIds.add(slideId);
@@ -257,14 +284,31 @@ export function openSlidePlugin(opts: OpenSlidePluginOptions): Plugin {
         return `export default ${JSON.stringify(resolvedConfig)};\n`;
       }
       if (id === resolved(FOLDERS_VMOD)) {
-        const manifest = await readManifest(manifestPath);
+        const file = await (resolvePublicEditorPath?.(manifestPath) ?? manifestPath);
+        const manifest = file ? await readManifest(file) : { folders: [], assignments: {} };
         return `export default ${JSON.stringify(manifest)};\n`;
       }
       return null;
     },
+    transform(code, id) {
+      if (!bundledDev) return;
+      const slideId = slideIdForEntry(id);
+      if (!slideId) return;
+      return `${code}
+if (import.meta.hot) {
+  import.meta.hot.accept((updatedModule) => {
+    if (!updatedModule) return;
+    window.dispatchEvent(new CustomEvent('open-slide:bundled-slide-changed', {
+      detail: { slideIds: [${JSON.stringify(slideId)}], module: updatedModule },
+    }));
+  });
+}
+`;
+    },
     handleHotUpdate(ctx) {
       const slideId = slideIdForEntry(ctx.file);
       if (!slideId) return;
+      if (bundledDev) return;
       // A speaker-note save writes the slide file itself. The notes plugin
       // records that write so we can recognise it here and skip the
       // `slide-changed` broadcast, which would otherwise bump the dev
