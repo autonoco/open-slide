@@ -10,7 +10,7 @@ Part of the [feature map](../FEATURES.md). Edit this file, then run `node script
 - A static build has no server of its own. `packages/core/src/cli/build.ts` writes plain files to `dist/`, and all the dev routes are absent.
 - A host can serve the published build and also run a live editor. The browser side of that is chosen by build environment variables read in `packages/core/src/app/lib/hosted-editor.ts`.
 - With a host, decks can have two copies: the source being edited and the published copy being served. `packages/core/src/vite/slide-source.ts` moves changes from one to the other.
-- Requests that write are checked for origin and content type in `packages/core/src/http/request-guard.ts`. The agent routes also refuse other machines unless a host is in charge.
+- Requests that write are checked for origin in `packages/core/src/http/request-guard.ts`, and for content type only where a route asks for a JSON body. The agent routes also refuse other machines unless a host is in charge.
 
 **Names that mislead**
 
