@@ -4,6 +4,10 @@ You are working on the **open-slide framework** — the runtime, CLI, and toolin
 
 (Slide-authoring guidance lives in the `slide-authoring` / `create-slide` skills under `apps/demo/.claude/skills/`. Use those only when editing files inside `apps/demo/slides/`.)
 
+## Start here
+
+[FEATURES.md](FEATURES.md) lists every feature and where its code lives. Look the feature up before you search the repo. When you add, move or remove a feature, change its `feature-map` file in the same pull request and run `node scripts/feature-map.mjs`.
+
 ## Layout
 
 pnpm + Turbo monorepo.
